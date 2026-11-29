@@ -522,7 +522,7 @@ SUCCESS ×2
 - 熔断状态是进程内的，每个 Pod 一套；实验期间暂停 HPA，保持 1 副本。
 - 本次“OPEN 下 `mode=ok` 快速失败”的验证实际发生在自动转 HALF_OPEN 之后，所以那两次调用正常打到了下游（17ms/8ms）；OPEN 短路已由 `notPermittedCalls=3` 和 `CallNotPermittedException` 证明。若要在 OPEN 窗口内观察 `mode=ok` 快速失败，需要在打开后 10 秒内立即发起调用。
 
-当前状态：主应用 `petclinic:v6`（revision 10）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
+当前状态：主应用 `petclinic:v7`（revision 13）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
 
 ### 4.12 Resilience4j：Timeout（客户端超时）
 
@@ -601,6 +601,61 @@ OPEN 时指标：`bufferedCalls=5`、`failedCalls=0`、`failureRate=0.0%`、`slo
 - 3 秒 read timeout 是本实验的环境覆盖；实验结束后是否保留，要结合下游 p99 和 SLO 再定。
 - fallback 仍返回 HTTP 200；判断降级要看响应体和熔断指标。
 
+### 4.14 Resilience4j：Retry 与 jitter
+
+目标：把瞬时失败变成可恢复的调用。Retry 在失败后按退避策略再次尝试；jitter 把重试时间打散，避免所有客户端同时重试形成“重试风暴”。
+
+实现（镜像 `petclinic:v7`，revision 13）：
+
+- 临时移除 `@CircuitBreaker`，只保留 `@Retry(name = "downstream", fallbackMethod = "fallback")`，先隔离观察重试。原因见“切面顺序”。
+- `application.properties`：
+  - `max-attempts=3`（1 次初始 + 2 次重试）
+  - `wait-duration=500ms`
+  - `enable-exponential-backoff=true`，`exponential-backoff-multiplier=2`
+  - `enable-randomized-wait=true`，`randomized-wait-factor=0.5`
+  - `retry-exceptions=org.springframework.web.client.HttpServerErrorException`（只重试 503，不重试超时）
+- 暴露 `/actuator/retries` 和 `/actuator/retryevents`；`k8s/petclinic.yml` 镜像升到 `petclinic:v7`。
+
+切面顺序（Resilience4j 2.4.0）：
+
+- `RetryAspect` order = `Integer.MAX_VALUE - 5`，`CircuitBreakerAspect` order = `Integer.MAX_VALUE - 4`；数值越小越外层，所以 **Retry 在外、CircuitBreaker 在内**。
+- 如果内层 CircuitBreaker 保留 fallback，失败会被它转换成降级的正常返回，外层 Retry 看不到异常，不会重试。因此本节先移除 CircuitBreaker；下一步把它加回来时，fallback 必须放在外层 Retry 上。
+
+实验（2026-11-29）：
+
+单次 `mode=error`：
+
+- HTTP 200、2.043s；fallback `error=ServiceUnavailable`、`cause=none`、`circuit=CLOSED`。
+- 事件：`RETRY`（attempt 1）→ `RETRY`（attempt 2）→ `ERROR`（attempt 3）。
+- 事件间隔 671ms、1303ms，对应两次退避等待：500ms × [0.5,1.5] 和 1000ms × [0.5,1.5]。
+
+jitter A/B（每次 5 个 `mode=error` 调用）：
+
+| 配置 | 5 次耗时 | 离散 |
+|---|---|---|
+| jitter 开启 | 1.201 / 1.451 / 1.660 / 1.403 / 1.558s | 约 0.46s |
+| jitter 关闭 | 1.591 / 1.536 / 1.529 / 1.533 / 1.532s | 除首次预热外 < 0.01s |
+
+切换方式：
+
+```bash
+kubectl set env deployment/petclinic -n petclinic RESILIENCE4J_RETRY_INSTANCES_DOWNSTREAM_ENABLE_RANDOMIZED_WAIT=false
+kubectl set env deployment/petclinic -n petclinic RESILIENCE4J_RETRY_INSTANCES_DOWNSTREAM_ENABLE_RANDOMIZED_WAIT-
+```
+
+变量名末尾的 `-` 表示删除该变量；删除后回落到镜像默认 `enable-randomized-wait=true`。
+
+关键结论：
+
+- `max-attempts=3` 是总尝试次数，不是重试次数：1 次初始 + 2 次重试。
+- 指数退避让等待从 500ms 增长到 1000ms；jitter 因子 0.5 把每次等待放到 [0.5x, 1.5x] 区间。两次等待的理论范围是 0.75–2.25s（不含请求本身）。
+- 只对 503 重试、不对 `ResourceAccessException`（超时）重试：重试超时会放大下游负载，通常应先解决容量/超时问题，而不是盲目重试。
+- jitter 的收益是打散重试峰值；代价是尾延迟更分散。A/B 显示开启时离散约 0.46s，关闭时除首次预热外几乎恒定在 1.53s。
+- Retry 在外、CircuitBreaker 在内时，每次重试都会经过熔断器，失败计数会被放大；如果熔断器保留 fallback，重试会被吞掉。下一步验证这个叠加效应。
+- 首次调用 2.043s 高于 A/B 的均值，包含连接/JIT 预热和一次较大的随机等待；看退避应看事件间隔和多次调用的分布，不只看单次。
+
+下一步：把 `@CircuitBreaker` 加回 `@Retry` 内层（去掉它的 fallback），验证 3 次尝试如何计入熔断窗口，以及 `CallNotPermittedException` 如何截断后续重试。
+
 ## 5. 测试
 
 ```bash
@@ -624,4 +679,5 @@ OPEN 时指标：`bufferedCalls=5`、`failedCalls=0`、`failureRate=0.0%`、`slo
 7. Resilience4j Circuit Breaker：已完成（见 4.11；CLOSED → OPEN → HALF_OPEN → CLOSED）。
 8. Resilience4j Timeout（客户端 connect/read 超时）：已完成（见 4.12；2s slow → 1s 超时 → CLOSED → OPEN）。
 9. Resilience4j slow-call 统计：已完成（见 4.13；5 次 2s 成功慢调用 → slowCallRate 100% → OPEN）。
-10. 下一步：Retry + jitter、Bulkhead、Rate Limiting、级联故障验证；全部完成后恢复 HPA。
+10. Resilience4j Retry + jitter：已完成（见 4.14；3 次尝试、指数退避、jitter A/B）。
+11. 下一步：Retry + CircuitBreaker 叠加、Bulkhead、Rate Limiting、级联故障验证；全部完成后恢复 HPA。

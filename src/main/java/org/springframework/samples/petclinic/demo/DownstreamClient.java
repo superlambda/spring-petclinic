@@ -22,7 +22,7 @@ import java.time.Duration;
 import java.util.Map;
 
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
-import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.retry.annotation.Retry;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -32,8 +32,8 @@ import org.springframework.web.client.RestClient;
 import org.springframework.web.util.UriComponentsBuilder;
 
 /**
- * The client that calls petclinic-downstream uses a Circuit Breaker to protect the actual
- * network calls.
+ * The client that calls petclinic-downstream wraps the actual network calls with
+ * Resilience4j.
  */
 @Service
 public class DownstreamClient {
@@ -59,7 +59,7 @@ public class DownstreamClient {
 		this.restClient = RestClient.builder().requestFactory(requestFactory).build();
 	}
 
-	@CircuitBreaker(name = "downstream", fallbackMethod = "fallback")
+	@Retry(name = "downstream", fallbackMethod = "fallback")
 	public Map<String, Object> call(String mode, long delayMs) {
 		// 用 scheme/host/port 拼接，避免源码中出现明文 URL 字面量触发 nohttp 校验
 		URI uri = UriComponentsBuilder.newInstance()
