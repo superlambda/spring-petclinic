@@ -19,13 +19,19 @@ package org.springframework.samples.petclinic.demo;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.time.Duration;
+import java.time.Instant;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import io.github.resilience4j.bulkhead.annotation.Bulkhead;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.github.resilience4j.retry.annotation.Retry;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.ParameterizedTypeReference;
@@ -37,9 +43,17 @@ import org.springframework.web.util.UriComponentsBuilder;
 /**
  * The client that calls petclinic-downstream wraps the actual network calls with
  * Resilience4j.
+ *
+ * <p>
+ * 失败时按“缓存优先、静态默认兜底”的顺序返回降级数据，见 {@link #fallback}。
  */
 @Service
 public class DownstreamClient {
+
+	private static final Logger log = LoggerFactory.getLogger(DownstreamClient.class);
+
+	private static final Map<String, Object> SAFE_DEFAULT = Map.of("status", "unavailable", "message",
+			"downstream unavailable; serving safe default");
 
 	private final RestClient restClient;
 
@@ -49,13 +63,22 @@ public class DownstreamClient {
 
 	private final int port;
 
+	private final long maxStaleMs;
+
+	/**
+	 * 每个 mode 最近一次成功响应，失败时作为降级数据返回。
+	 */
+	private final Map<String, CachedResponse> lastKnownGood = new ConcurrentHashMap<>();
+
 	public DownstreamClient(CircuitBreakerRegistry circuitBreakerRegistry,
 			@Value("${demo.downstream.host:localhost}") String host, @Value("${demo.downstream.port:8081}") int port,
 			@Value("${demo.downstream.connect-timeout-ms:500}") long connectTimeoutMs,
-			@Value("${demo.downstream.read-timeout-ms:1000}") long readTimeoutMs) {
+			@Value("${demo.downstream.read-timeout-ms:1000}") long readTimeoutMs,
+			@Value("${demo.degradation.max-stale-ms:300000}") long maxStaleMs) {
 		this.circuitBreakerRegistry = circuitBreakerRegistry;
 		this.host = host;
 		this.port = port;
+		this.maxStaleMs = maxStaleMs;
 		HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(connectTimeoutMs)).build();
 		JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
 		requestFactory.setReadTimeout(Duration.ofMillis(readTimeoutMs));
@@ -77,14 +100,46 @@ public class DownstreamClient {
 			.queryParam("delayMs", delayMs)
 			.build()
 			.toUri();
-		return this.restClient.get().uri(uri).retrieve().body(new ParameterizedTypeReference<Map<String, Object>>() {
-		});
+		Map<String, Object> response = this.restClient.get()
+			.uri(uri)
+			.retrieve()
+			.body(new ParameterizedTypeReference<Map<String, Object>>() {
+			});
+		if (response != null) {
+			// 只更新降级缓存，不改变返回给调用方的响应形状
+			Map<String, Object> snapshot = Collections.unmodifiableMap(new LinkedHashMap<>(response));
+			this.lastKnownGood.put(mode, new CachedResponse(snapshot, Instant.now()));
+		}
+		return response;
 	}
 
 	Map<String, Object> fallback(String mode, long delayMs, Throwable ex) {
-		String cause = (ex.getCause() != null) ? ex.getCause().getClass().getSimpleName() : "none";
-		return Map.of("status", "degraded", "mode", mode, "delayMs", delayMs, "error", ex.getClass().getSimpleName(),
-				"cause", cause, "circuit", this.circuitBreakerRegistry.circuitBreaker("downstream").getState().name());
+		Instant now = Instant.now();
+		CachedResponse cached = this.lastKnownGood.get(mode);
+		long ageMs = (cached != null) ? Duration.between(cached.cachedAt(), now).toMillis() : -1;
+		boolean cacheUsable = cached != null && ageMs <= this.maxStaleMs;
+
+		Map<String, Object> result = new LinkedHashMap<>();
+		result.put("status", "degraded");
+		result.put("degraded", true);
+		result.put("source", cacheUsable ? "cache" : "default");
+		result.put("mode", mode);
+		result.put("delayMs", delayMs);
+		result.put("data", cacheUsable ? cached.body() : SAFE_DEFAULT);
+		if (cacheUsable) {
+			result.put("cachedAt", cached.cachedAt().toString());
+			result.put("ageMs", ageMs);
+		}
+		result.put("error", ex.getClass().getSimpleName());
+		result.put("cause", (ex.getCause() != null) ? ex.getCause().getClass().getSimpleName() : "none");
+		String circuitState = this.circuitBreakerRegistry.circuitBreaker("downstream").getState().name();
+		result.put("circuit", circuitState);
+		log.warn("downstream degraded: mode={}, source={}, error={}, circuit={}, ageMs={}", mode, result.get("source"),
+				ex.getClass().getSimpleName(), circuitState, ageMs);
+		return result;
+	}
+
+	private record CachedResponse(Map<String, Object> body, Instant cachedAt) {
 	}
 
 }

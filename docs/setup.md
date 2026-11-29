@@ -1,6 +1,6 @@
 # 环境搭建记录
 
-本机 Cloud-native & SRE 学习环境索引。最后更新：2026-11-26。
+本机 Cloud-native & SRE 学习环境索引。最后更新：2026-11-29。
 
 ## 当前环境
 
@@ -12,7 +12,7 @@
 | Docker Desktop | 4.99.0，Engine 29.9.3，BuildKit |
 | Kubernetes | Docker Desktop，1 node，v1.36.4，context `docker-desktop` |
 | 命名空间 | `petclinic`（已设为当前 context 默认） |
-| 镜像 | `petclinic:dev`、`petclinic:v2`、`petclinic:v3`（下游 harness）、`petclinic:v4`（Resilience4j 客户端），非 root 10001 |
+| 镜像 | 当前 `petclinic:v12`；历史 `petclinic:dev`、`v2`–`v11`，`petclinic:v3`（下游 harness），非 root 10001 |
 
 ## 1. 仓库与 CLI
 
@@ -799,9 +799,79 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 - RateLimiter 的事件订阅是显式开关：`subscribe-for-events` 为 `null` 或 `false` 时，Spring 集成不会创建事件消费者，`/actuator/ratelimiterevents` 返回空数组。v10 的限流行为完全正常，只是事件看不到；v11 加上 `true` 后才补齐。这一点和 CircuitBreaker / Retry / Bulkhead 默认会订阅事件不同。
 - 本次实验全部用 `mode=ok`，Retry 没有发生任何重试；`RequestNotPermitted` 也不在 `retry-exceptions` 里，Retry 只是把它记成 `IGNORED_ERROR` 后交给 fallback。按切面顺序推断，如果未来发生 503 重试，每次重试都会再经过 RateLimiter、再消耗一个许可；这一条是设计注意点，本次没有实测。
 
-状态：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
+状态（4.17 实验时）：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
 
-下一步：Graceful Degradation（优雅降级）。
+### 4.18 Graceful Degradation（优雅降级）
+
+目标：下游不可用时，调用方仍然拿到可用的数据，而不是一个“HTTP 200 但没有业务数据”的错误报告。此前的 fallback 只返回 `status=degraded` 和错误元数据；这一节把它改成“同 mode 的最近成功缓存优先，静态安全默认值兜底”，并保留可观测字段。
+
+实现（镜像 `petclinic:v12`，revision 19，Pod `petclinic-6fb499d596-hlcfr`）：
+
+- `DownstreamClient` 成功时把下游响应按 `mode` 存入进程内 `ConcurrentHashMap`，记录缓存时间；返回给调用方的成功响应形状不变。
+- `fallback` 读取同 `mode` 的缓存：
+  - 缓存存在且 `ageMs <= demo.degradation.max-stale-ms`（默认 300000ms，即 5 分钟）→ `source=cache`，`data` 为缓存响应，附带 `cachedAt`、`ageMs`。
+  - 否则 → `source=default`，`data` 为 `{"status":"unavailable","message":"downstream unavailable; serving safe default"}`。
+- 降级响应新增 `degraded=true`、`source`、`data`；保留 `error`、`cause`、`circuit`。
+- 每次降级打一条 WARN 日志。
+- `application.properties`：`demo.degradation.max-stale-ms=300000`。
+- 成功路径没有 `source`：只有 fallback 才带 `source`；判断降级看 `degraded=true` / `source`，不能只看 HTTP 200。
+
+实验（2026-11-29，干净复跑；先 `kubectl rollout restart` 清空缓存与熔断窗口）：
+
+| 步骤 | 结果 |
+|---|---|
+| 预热 `mode=ok` | 200、原始下游 JSON、`status=ok`，无 `source` |
+| 预热 `mode=slow&delayMs=2000` | 200、原始下游 JSON、`mode=slow`，约 2s；`slowCalls=1` |
+| 第 1 次 `mode=error` | 3 次尝试均 503；窗口 5 次调用（2 成功 + 3 失败），`failureRate=60%` → `CLOSED → OPEN`；fallback `source=default`、`error=ServiceUnavailable`、`circuit=OPEN` |
+| 第 2 次 `mode=error` | 约 10ms；`source=default`、`error=CallNotPermittedException`、`circuit=OPEN` |
+| OPEN 内 `mode=ok` | 约 10ms；`source=cache`、`data` 为 12:41:52 的成功快照、`cachedAt=12:41:52.731`、`ageMs=3426`、`error=CallNotPermittedException`、`circuit=OPEN` |
+| OPEN 内 `mode=slow&delayMs=2000` | 约 10ms（平时约 2s）；`source=cache`、`data` 为 12:41:54 的成功快照、`ageMs=1416` |
+| OPEN 内 `mode=error` | 约 10ms；`source=default`、`data.status=unavailable`、`error=CallNotPermittedException` |
+| OPEN 指标 | `bufferedCalls=5`、`failedCalls=3`、`failureRate=60.0%`、`slowCalls=1`、`slowCallRate=20.0%`、`notPermittedCalls=4`、`state=OPEN` |
+| 恢复 | `sleep 11` 后 3 次 `mode=ok` 均成功（原始 JSON，无 `source`）；`HALF_OPEN → CLOSED`，最终 `bufferedCalls=0`、`failedCalls=0` |
+
+降级响应示例（OPEN 内 `mode=ok`）：
+
+```json
+{
+  "status": "degraded",
+  "degraded": true,
+  "source": "cache",
+  "mode": "ok",
+  "delayMs": 2000,
+  "data": {"timestamp": "...", "instance": "petclinic-downstream-...", "mode": "ok", "status": "ok"},
+  "cachedAt": "...",
+  "ageMs": 3426,
+  "error": "CallNotPermittedException",
+  "cause": "none",
+  "circuit": "OPEN"
+}
+```
+
+第一次手动执行的插曲（2026-11-29）：
+
+- 手动一条条执行时，第 1 次 `mode=error` 在 12:21:48 打开熔断；下一条命令到 12:22:23 才执行，10 秒的 OPEN 窗口早已结束，熔断已自动进入 HALF_OPEN。
+- 半开会真正放行探针到下游：第 2 次 `mode=error` 的 3 次尝试都打到了下游，所以 fallback 的 `error=ServiceUnavailable`，不是 `CallNotPermittedException`；3 次 503 又把熔断从 HALF_OPEN 打回 OPEN。
+- 之后的 `mode=ok` / `mode=slow` 也发生在 HALF_OPEN，下游健康，探针成功，所以返回原始 JSON，没有 `source`；这不是降级，也不会走缓存。
+- 半开 3 个探针为 2 成功 + 1 失败 = 33% < 50%，熔断从 HALF_OPEN 回到 CLOSED；那次 `mode=error` 的 fallback 显示 `circuit=CLOSED`，随后重试的 2 次失败记入 CLOSED 窗口。
+- 教训：验证“OPEN 期间”的行为，必须把“打开熔断”和“验证调用”放在同一个 shell 块里连续执行，不能手动逐条执行；10 秒窗口比想象中短。
+
+关键结论：
+
+- 优雅降级的核心是“可用数据 + 明确的降级标记”，不是把异常包装成 HTTP 200。调用方要能继续处理，同时知道数据质量下降了。
+- 两级兜底：缓存优先（同 mode 的最近成功数据），没有缓存或过期才用静态默认值。缓存提供“旧但真实”的数据，默认值提供“安全但可能为空”的数据。
+- `source` 只出现在 fallback 响应里；成功响应是下游原始 JSON。判断降级看 `degraded=true` / `source`，不能只看 HTTP 200。
+- `max-stale-ms` 是缓存新鲜度的边界。没有它，缓存会变成永久真相；demo 用 5 分钟，生产值应由业务容忍度决定（如费率表分钟级、账户余额 0）。
+- 缓存 key 用 `mode` 是为了 demo 的故障注入维度；真实系统应按“资源/查询”做 key，不能把测试参数当业务 key。
+- 缓存是进程内的，每个 Pod 一份。恢复 HPA 后新 Pod 缓存是冷的，降级可能先走 `default`；生产上应使用共享缓存或预热。
+- `COUNT_BASED` 的 `minimum-number-of-calls` 是总调用数：窗口里已有 2 次成功时，3 次失败就凑到 5 次，失败率 60% 直接打开。4.15 的冷窗口需要两次用户调用才打开，差别就在这里。
+- OPEN 只有 10 秒；HALF_OPEN 会真的放行探针。探针成功就不会走 fallback，所以看不到 `source`；手动实验的节奏很容易错过 OPEN 窗口。
+- HALF_OPEN 的判定看的是放行探针的失败率：2 成功 + 1 失败 = 33% < 50%，所以回到 CLOSED，而不是因为“有一次失败”就重新打开。
+- HTTP 200 会掩盖降级；Week 3 接指标时要单独统计 `degraded=true` / `source=cache|default` / WARN 日志，否则 SLI 会把降级算成成功。
+
+状态：主应用 `petclinic:v12`（revision 19，Pod `petclinic-6fb499d596-hlcfr`）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
+
+下一步：级联故障负载测试；完成后恢复 HPA。
 
 ## 5. 测试
 
@@ -827,4 +897,8 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 8. Resilience4j Timeout（客户端 connect/read 超时）：已完成（见 4.12；2s slow → 1s 超时 → CLOSED → OPEN）。
 9. Resilience4j slow-call 统计：已完成（见 4.13；5 次 2s 成功慢调用 → slowCallRate 100% → OPEN）。
 10. Resilience4j Retry + jitter：已完成（见 4.14；3 次尝试、指数退避、jitter A/B）。
-11. 下一步：Retry + CircuitBreaker 叠加、Bulkhead、Rate Limiting、级联故障验证；全部完成后恢复 HPA。
+11. Resilience4j Retry + CircuitBreaker 叠加：已完成（见 4.15；3 次尝试计入窗口、CallNotPermittedException 截断）。
+12. Resilience4j Bulkhead：已完成（见 4.16；2 并发、快速拒绝、熔断忽略 BulkheadFullException）。
+13. Resilience4j Rate Limiting：已完成（见 4.17；2 次/秒、事件订阅开关）。
+14. Graceful Degradation：已完成（见 4.18；缓存/默认两级兜底、source/degraded 字段）。
+15. 下一步：级联故障负载测试；完成后恢复 HPA。
