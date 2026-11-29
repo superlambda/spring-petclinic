@@ -522,7 +522,7 @@ SUCCESS ×2
 - 熔断状态是进程内的，每个 Pod 一套；实验期间暂停 HPA，保持 1 副本。
 - 本次“OPEN 下 `mode=ok` 快速失败”的验证实际发生在自动转 HALF_OPEN 之后，所以那两次调用正常打到了下游（17ms/8ms）；OPEN 短路已由 `notPermittedCalls=3` 和 `CallNotPermittedException` 证明。若要在 OPEN 窗口内观察 `mode=ok` 快速失败，需要在打开后 10 秒内立即发起调用。
 
-当前状态：主应用 `petclinic:v8`（revision 14）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
+当前状态：主应用 `petclinic:v9`（revision 15）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
 
 ### 4.12 Resilience4j：Timeout（客户端超时）
 
@@ -714,6 +714,43 @@ STATE_TRANSITION: State transition from OPEN to HALF_OPEN
 状态：主应用 `petclinic:v8`（revision 14）1 副本，下游 `petclinic:v3` 1 副本；熔断器已恢复 CLOSED；HPA 仍暂停。
 
 下一步：Bulkhead（舱壁隔离）。
+
+### 4.16 Resilience4j：Bulkhead（舱壁隔离）
+
+目标：给下游调用加一个“同时最多几个人”的上限。舱壁只放行固定数量的并发调用，超出的请求立刻失败，不排队、不继续占线程。这样下游变慢时，应用不会被越积越多的等待请求拖垮。
+
+可以把它想成餐厅只有 2 张桌子：第 3、4 位客人不会在门口无限等，而是直接被告知“现在满了”。
+
+实现（镜像 `petclinic:v9`，revision 15，Pod `petclinic-7495c4994c-sf2dm`）：
+
+- `DownstreamClient` 最内层加 `@Bulkhead(name = "downstream")`。切面 order：Retry `Integer.MAX_VALUE - 5`、CircuitBreaker `MAX - 4`、Bulkhead `MAX - 1`；数值越小越靠外，所以真实调用链是 Retry → CircuitBreaker → Bulkhead → HTTP。
+- `max-concurrent-calls=2`：同时最多 2 个调用持有许可；`max-wait-duration=0`：拿不到许可立即失败，不等待。
+- 熔断器增加 `ignore-exceptions=io.github.resilience4j.bulkhead.BulkheadFullException`：舱壁满时抛出的是这个异常，它代表主动限流而不是下游故障，所以熔断器不把这次调用记成失败。
+- 暴露 `/actuator/bulkheads` 和 `/actuator/bulkheadevents`。
+
+实验（2026-11-29）：从集群内的 `petclinic:v9` 客户端 Pod，用 curl 同时发 4 个 `mode=slow&delayMs=900` 请求。
+
+| 项目 | 结果 |
+|---|---|
+| 4 个请求 | 2 个约 0.98s、HTTP 200，返回下游 JSON；2 个约 26ms、HTTP 200，返回 fallback |
+| 被拒响应体 | `status=degraded`、`error=BulkheadFullException`、`cause=none`、`circuit=CLOSED` |
+| 舱壁事件 | `CALL_PERMITTED ×2`、`CALL_REJECTED ×2`、`CALL_FINISHED ×2` |
+| 熔断指标 | CLOSED、bufferedCalls 2、failedCalls 0、failureRate -1.0%、slowCalls 0、slowCallRate -1.0%、notPermitted 0 |
+| 熔断事件 | `IGNORED_ERROR ×2`（durationInMs 1）、`SUCCESS ×2`（durationInMs 960） |
+| 重试事件 | `IGNORED_ERROR ×2`、numberOfAttempts 0 |
+
+关键结论：
+
+- 舱壁限制的是“同时持有许可的调用数”，不是请求总数，也不是排队长度。2 个请求在 900ms 内占着许可，后到的 2 个在 `max-wait-duration=0` 下立即被拒，所以只花了约 26ms。
+- 被拒的请求不会重试：`BulkheadFullException` 不在 `retry-exceptions` 里，Retry 记一条 `IGNORED_ERROR(0)` 后交给 fallback。限流场景重试只会让拥塞更糟。
+- 舱壁拿不到许可时会抛出 `BulkheadFullException`；这个异常类在熔断器的 `ignore-exceptions` 名单里，所以熔断器只发布一条 `IGNORED_ERROR` 事件，不把这次调用记成失败，也不放进 `bufferedCalls` 窗口。异常本身不会被吞掉，仍会继续抛给外层的 Retry/fallback。最终 `bufferedCalls=2`、`failedCalls=0`，熔断器保持 CLOSED。如果不忽略，4 次调用里会记 2 次失败；反复并发后熔断器可能打开，把“我们自己限流”误判成“下游坏了”。
+- `delayMs=900` 低于 slow-call 阈值 1s，所以 `slowCalls=0`。熔断器这次保持 CLOSED，一方面因为拒绝被忽略，另一方面成功调用只有 2 次，还没到 `minimum-number-of-calls=5`。
+- Retry 的 `SUCCESS` 事件只在“先失败过、重试后成功”时出现，`numberOfAttempts` 记的是成功前失败了几次（重试次数），不是总尝试次数。本例两个成功调用都是第一次尝试就成功，所以重试事件里只有两条 `IGNORED_ERROR`，没有 `SUCCESS`；不是事件丢了。
+- 被拒的调用只有 `CALL_REJECTED`，没有 `CALL_FINISHED`：它根本没拿到许可，也就没有“释放许可”这一步。
+
+状态：主应用 `petclinic:v9`（revision 15）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
+
+下一步：Rate Limiting（限流）。
 
 ## 5. 测试
 
