@@ -522,7 +522,7 @@ SUCCESS ×2
 - 熔断状态是进程内的，每个 Pod 一套；实验期间暂停 HPA，保持 1 副本。
 - 本次“OPEN 下 `mode=ok` 快速失败”的验证实际发生在自动转 HALF_OPEN 之后，所以那两次调用正常打到了下游（17ms/8ms）；OPEN 短路已由 `notPermittedCalls=3` 和 `CallNotPermittedException` 证明。若要在 OPEN 窗口内观察 `mode=ok` 快速失败，需要在打开后 10 秒内立即发起调用。
 
-当前状态：主应用 `petclinic:v9`（revision 15）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
+当前状态：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
 
 ### 4.12 Resilience4j：Timeout（客户端超时）
 
@@ -751,6 +751,57 @@ STATE_TRANSITION: State transition from OPEN to HALF_OPEN
 状态：主应用 `petclinic:v9`（revision 15）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
 
 下一步：Rate Limiting（限流）。
+
+### 4.17 Resilience4j：Rate Limiting（限流）
+
+目标：限制“单位时间内总共放行多少个请求”。它和 Bulkhead 管的是两件事：
+
+- Bulkhead：同一时刻最多几个人在座位上。
+- RateLimiter：每个时间窗口总共发几张票。
+
+可以想成电影院：舱壁是影厅里的 2 个座位，限流是每秒钟只卖 2 张票。座位还空着，但这一秒的票卖完了，后来的人也要等下一轮。
+
+实现（镜像 `petclinic:v11`，revision 17，Pod `petclinic-6b7598ccd6-dhzm7`）：
+
+- `DownstreamClient` 在 CircuitBreaker 和 Bulkhead 之间加 `@RateLimiter(name = "downstream")`。切面 order：Retry `MAX - 5`、CircuitBreaker `MAX - 4`、RateLimiter `MAX - 3`、Bulkhead `MAX - 1`，所以调用链是 Retry → CircuitBreaker → RateLimiter → Bulkhead → HTTP。
+- `limit-for-period=2`、`limit-refresh-period=1s`：每 1 秒放行 2 个调用。
+- `timeout-duration=0`：拿不到许可立刻失败，不排队等待。
+- 熔断器 `ignore-exceptions` 增加 `RequestNotPermitted`：限流拒绝是主动保护，不是下游故障。
+- `subscribe-for-events=true`：RateLimiter 的事件订阅是显式开关，不加这一项 `/actuator/ratelimiterevents` 会是空的（v10 已实际验证）。
+- 暴露 `/actuator/ratelimiters` 和 `/actuator/ratelimiterevents`。
+
+实验（2026-11-29）：从集群内的 `rl-client` Pod，每轮同时发 4 个 `mode=ok`，两轮之间停 1.2 秒，让 1 秒的限流窗口刷新。
+
+| 轮次 | 结果 |
+|---|---|
+| 第 1 轮 | 2 个约 62ms 返回下游 JSON；2 个约 24ms 返回 fallback |
+| 第 2 轮 | 2 个约 10ms 返回下游 JSON；2 个约 7ms 返回 fallback |
+| 被限流响应体 | `status=degraded`、`error=RequestNotPermitted`、`cause=none`、`circuit=CLOSED` |
+| 限流事件（两轮合计） | `SUCCESSFUL_ACQUIRE ×4`、`FAILED_ACQUIRE ×4` |
+| 熔断指标 | CLOSED、bufferedCalls 4、failedCalls 0、failureRate -1.0%、slowCalls 0、slowCallRate -1.0%、notPermitted 0 |
+
+第 1 轮比第 2 轮慢，是因为第 1 轮包含首次连接建立，第 2 轮复用了 keep-alive 连接。
+
+v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 的行为与之一致：
+
+```text
+熔断事件：IGNORED_ERROR ×4（RequestNotPermitted）、SUCCESS ×4
+重试事件：IGNORED_ERROR ×4，numberOfAttempts 0，没有 SUCCESS
+舱壁事件：CALL_PERMITTED ×4、CALL_FINISHED ×4，没有 CALL_REJECTED
+```
+
+关键结论：
+
+- RateLimiter 限制的是“每个时间窗口的调用总数”，不是同时并发数。第 1 轮用掉 2 个许可后，另外 2 个立刻被拒；1.2 秒后窗口刷新，第 2 轮又能放行 2 个。
+- 被限流的请求不重试：`RequestNotPermitted` 不在 `retry-exceptions` 里，Retry 记一条 `IGNORED_ERROR(0)` 后交给 fallback。限流已经说明“现在不该再来”，重试只会加重拥塞。
+- 熔断器把 `RequestNotPermitted` 记为 `IGNORED_ERROR`，不是失败：它不放进 `bufferedCalls`，所以两轮 8 次调用结束后窗口里只有 4 个成功调用，熔断器保持 CLOSED。不忽略的话，限流会把熔断器打开，把“主动保护”误判成“下游坏了”。
+- RateLimiter 在 Bulkhead 外层：被限流的 4 个请求根本没走到舱壁，所以舱壁只有 4 个 `CALL_PERMITTED` / 4 个 `CALL_FINISHED`，没有 `CALL_REJECTED`。放行的调用每次只占 1 个并发许可，每轮最多 2 个同时，所以舱壁也不会满。
+- RateLimiter 的事件订阅是显式开关：`subscribe-for-events` 为 `null` 或 `false` 时，Spring 集成不会创建事件消费者，`/actuator/ratelimiterevents` 返回空数组。v10 的限流行为完全正常，只是事件看不到；v11 加上 `true` 后才补齐。这一点和 CircuitBreaker / Retry / Bulkhead 默认会订阅事件不同。
+- 本次实验全部用 `mode=ok`，Retry 没有发生任何重试；`RequestNotPermitted` 也不在 `retry-exceptions` 里，Retry 只是把它记成 `IGNORED_ERROR` 后交给 fallback。按切面顺序推断，如果未来发生 503 重试，每次重试都会再经过 RateLimiter、再消耗一个许可；这一条是设计注意点，本次没有实测。
+
+状态：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
+
+下一步：Graceful Degradation（优雅降级）。
 
 ## 5. 测试
 

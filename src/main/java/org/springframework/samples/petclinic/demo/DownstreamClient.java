@@ -24,6 +24,7 @@ import java.util.Map;
 import io.github.resilience4j.bulkhead.annotation.Bulkhead;
 import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
+import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.github.resilience4j.retry.annotation.Retry;
 
 import org.springframework.beans.factory.annotation.Value;
@@ -63,6 +64,7 @@ public class DownstreamClient {
 
 	@Retry(name = "downstream", fallbackMethod = "fallback")
 	@CircuitBreaker(name = "downstream")
+	@RateLimiter(name = "downstream")
 	@Bulkhead(name = "downstream")
 	public Map<String, Object> call(String mode, long delayMs) {
 		// 用 scheme/host/port 拼接，避免源码中出现明文 URL 字面量触发 nohttp 校验

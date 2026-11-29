@@ -125,6 +125,7 @@
 - [x] 使用 Resilience4j Retry 实现指数退避与随机抖动。
 - [x] 验证 Retry 与 CircuitBreaker 叠加：重试逐次计入熔断窗口，`CallNotPermittedException` 截断后续尝试。
 - [x] 使用 Resilience4j Bulkhead 限制下游并发，验证快速拒绝与熔断器忽略策略。
+- [x] 使用 Resilience4j RateLimiter 限制每秒调用数，验证事件订阅开关。
 - [ ] 验证故障是否会在服务之间级联传播。
 
 #### 3. 阶段验收
