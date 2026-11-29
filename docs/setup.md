@@ -522,7 +522,7 @@ SUCCESS ×2
 - 熔断状态是进程内的，每个 Pod 一套；实验期间暂停 HPA，保持 1 副本。
 - 本次“OPEN 下 `mode=ok` 快速失败”的验证实际发生在自动转 HALF_OPEN 之后，所以那两次调用正常打到了下游（17ms/8ms）；OPEN 短路已由 `notPermittedCalls=3` 和 `CallNotPermittedException` 证明。若要在 OPEN 窗口内观察 `mode=ok` 快速失败，需要在打开后 10 秒内立即发起调用。
 
-当前状态：主应用 `petclinic:v7`（revision 13）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
+当前状态：主应用 `petclinic:v8`（revision 14）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
 
 ### 4.12 Resilience4j：Timeout（客户端超时）
 
@@ -655,6 +655,65 @@ kubectl set env deployment/petclinic -n petclinic RESILIENCE4J_RETRY_INSTANCES_D
 - 首次调用 2.043s 高于 A/B 的均值，包含连接/JIT 预热和一次较大的随机等待；看退避应看事件间隔和多次调用的分布，不只看单次。
 
 下一步：把 `@CircuitBreaker` 加回 `@Retry` 内层（去掉它的 fallback），验证 3 次尝试如何计入熔断窗口，以及 `CallNotPermittedException` 如何截断后续重试。
+
+### 4.15 Resilience4j：Retry 与 CircuitBreaker 叠加
+
+目标：验证 Retry 在外、CircuitBreaker 在内时的交互：每次重试都计入熔断窗口；熔断打开后，Retry 的后续尝试被 `CallNotPermittedException` 截断；fallback 只挂在外层 Retry 上，避免内层熔断器把失败吞成正常返回。
+
+实现（镜像 `petclinic:v8`，revision 14，Pod `petclinic-7c475974cd-trfwh`）：
+
+- `DownstreamClient`：外层 `@Retry(name = "downstream", fallbackMethod = "fallback")`，内层 `@CircuitBreaker(name = "downstream")`；CircuitBreaker 不带 `fallbackMethod`。
+- 参数不变：重试 3 次总尝试、500ms 起步指数退避 ×2、jitter 0.5、只重试 503；熔断 COUNT_BASED 10、minimum 5、failure rate 50%、open 10s、half-open 3。
+- `k8s/petclinic.yml` 镜像升到 `petclinic:v8`。
+
+实验（2026-11-29）：
+
+| 调用 | 耗时 | fallback 关键字段 | 调用后熔断指标 |
+|---|---|---|---|
+| 基线 | — | — | CLOSED、buffered 0、failed 0、failureRate -1.0%、notPermitted 0 |
+| 第 1 次 `mode=error` | 2.055s | error=ServiceUnavailable、circuit=CLOSED | CLOSED、buffered 3、failed 3、failureRate -1.0%、slowCallRate -1.0%、notPermitted 0 |
+| 第 2 次 `mode=error` | 0.928s | error=CallNotPermittedException、circuit=OPEN | OPEN、buffered 5、failed 5、failureRate 100.0%、slowCallRate 0.0%、notPermitted 1 |
+| 第 3 次 `mode=error` | 5.17ms | error=CallNotPermittedException、circuit=OPEN | OPEN、notPermitted 2 |
+
+Retry 事件：
+
+```text
+RETRY(1) → RETRY(2) → ERROR(3)                 # 第 1 次调用，3 次尝试都打下游
+RETRY(1) → RETRY(2) → IGNORED_ERROR(0)         # 第 2 次调用，第 3 次尝试被截断
+IGNORED_ERROR(0)                               # 第 3 次调用，首次尝试即被截断
+```
+
+第 1 次调用三次尝试的时间戳为 01:41:12.722 / 13.458 / 14.708，间隔 736ms、1250ms，对应两次 jitter 退避；第 2 次调用前两次尝试间隔 335ms。
+
+CircuitBreaker 事件：
+
+```text
+ERROR ×5（durationInMs 42 / 4 / 8 / 5 / 9）
+FAILURE_RATE_EXCEEDED
+STATE_TRANSITION: State transition from CLOSED to OPEN
+NOT_PERMITTED ×2
+STATE_TRANSITION: State transition from OPEN to HALF_OPEN
+```
+
+最后一条 OPEN→HALF_OPEN 是事件查询时已过 10 秒、自动转半开产生的，不是第三次调用触发。
+
+恢复：半开状态后连续 3 次 `mode=ok`（20.494 / 20.521 / 20.550，约 86ms）全部成功，`HALF_OPEN → CLOSED`，最终 `bufferedCalls=0`、`failedCalls=0`。
+
+关键结论：
+
+- Retry 在外层时，一次用户调用的每次重试都是一次独立的熔断器调用。`max-attempts=3` 意味着一次失败的用户请求会给窗口贡献最多 3 次失败：第 1 次调用贡献 3 次，第 2 次调用的前 2 次尝试把窗口推到 5/5 = 100% 并触发 OPEN。重试放大了熔断器的失败计数。
+- 第 2 次调用仍要等完两次退避（0.928s）：Retry 的等待计划在第 3 次尝试之前就已确定，只有第 3 次尝试的权限检查才会遇到 OPEN。因此第一次“毫秒级快速失败”出现在第 3 次用户调用（5.17ms），而不是第 2 次。
+- COUNT_BASED 窗口按“调用次数”滑动，不按时间过期：第 1 次与第 2 次调用相隔约 73 秒，前 3 次失败仍在窗口里，第 2 次的前 2 次尝试直接补到 5 次触发打开。TIME_BASED 才会因时间流逝淘汰旧记录。
+- `IGNORED_ERROR` 的 `numberOfAttempts=0` 不是“第 0 次尝试”，而是“这种事件不记录尝试次数”：`RetryOnIgnoredErrorEvent` 的构造函数只有名字和异常两个参数，内部固定填 0。它表示“这个异常不在 retry-exceptions 里，立即放弃重试”。实际发生了几次尝试，要看它前面的 `RETRY` 事件（`RETRY(1)`、`RETRY(2)`）和时间戳。
+- CircuitBreaker 事件里的 `durationInMs` 只统计单次 HTTP 尝试（4–9ms），不包含 Retry 的退避等待，因为 CircuitBreaker 在内层。退避时间不会影响熔断器的 slow-call 统计。
+- `stateTransition` 字段返回的是可读字符串 `State transition from CLOSED to OPEN`，不是枚举名 `CLOSED_TO_OPEN`。
+- `wait-duration-in-open-state=10s` 相对手工观察很短：把“第 2 次调用 → 看指标 → 第 3 次调用”放在同一个命令块里连续执行，才能在 OPEN 窗口内看到快速失败；事件查询时出现额外的 OPEN→HALF_OPEN 是正常的。
+- fallback 仍是 HTTP 200 + `status=degraded`，是否失败看响应体 `error`、`circuit` 和熔断指标。
+- 3 次 `mode=ok` 的半开探针可以把状态恢复为 CLOSED，恢复后窗口重置为 0。
+
+状态：主应用 `petclinic:v8`（revision 14）1 副本，下游 `petclinic:v3` 1 副本；熔断器已恢复 CLOSED；HPA 仍暂停。
+
+下一步：Bulkhead（舱壁隔离）。
 
 ## 5. 测试
 

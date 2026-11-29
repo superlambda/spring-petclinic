@@ -31,7 +31,7 @@ spec:
       terminationGracePeriodSeconds: 40
       containers:
         - name: workload
-          image: petclinic:v7
+          image: petclinic:v8
           imagePullPolicy: IfNotPresent
           env:
             - name: SPRING_PROFILES_ACTIVE

@@ -123,6 +123,7 @@
 - [x] 配置客户端 connect/read 超时，验证慢调用被截断并触发熔断。
 - [x] 配置 slow-call 阈值，验证慢调用率触发熔断。
 - [x] 使用 Resilience4j Retry 实现指数退避与随机抖动。
+- [x] 验证 Retry 与 CircuitBreaker 叠加：重试逐次计入熔断窗口，`CallNotPermittedException` 截断后续尝试。
 - [ ] 验证故障是否会在服务之间级联传播。
 
 #### 3. 阶段验收
