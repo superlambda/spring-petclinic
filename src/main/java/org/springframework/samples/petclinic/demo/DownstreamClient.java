@@ -113,7 +113,9 @@ public class DownstreamClient {
 		return response;
 	}
 
-	Map<String, Object> fallback(String mode, long delayMs, Throwable ex) {
+	// Resilience4j 通过反射调用 fallback；必须是 public，否则并发下可能触发
+	// FallbackMethod 的 setAccessible 竞态，导致 IllegalAccessException → HTTP 500
+	public Map<String, Object> fallback(String mode, long delayMs, Throwable ex) {
 		Instant now = Instant.now();
 		CachedResponse cached = this.lastKnownGood.get(mode);
 		long ageMs = (cached != null) ? Duration.between(cached.cachedAt(), now).toMillis() : -1;

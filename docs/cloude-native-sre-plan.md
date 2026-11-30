@@ -127,7 +127,7 @@
 - [x] 使用 Resilience4j Bulkhead 限制下游并发，验证快速拒绝与熔断器忽略策略。
 - [x] 使用 Resilience4j RateLimiter 限制每秒调用数，验证事件订阅开关。
 - [x] 实现优雅降级：下游失败时返回缓存/默认数据，并保留降级标记。
-- [ ] 验证故障是否会在服务之间级联传播。
+- [x] 验证故障是否会在服务之间级联传播。
 
 #### 3. 阶段验收
 
@@ -139,6 +139,8 @@
 - Circuit Breaker 和 Bulkhead 如何防止级联故障？
 - Graceful Degradation 和 Circuit Breaker 分别解决什么问题？
 - 如何在尽量不影响服务的情况下发布新版本？
+
+验收记录见 [Week 2 验收记录](week-2-acceptance.md)。
 
 ---
 

@@ -74,6 +74,7 @@ Build gotchas:
 - `docs/setup.md` — environment setup and experiment log, in Chinese; append a `### 4.x` section for each hands-on stage and update the "当前状态" line.
 - `docs/cloude-native-sre-plan.md` — 4-week learning plan and Week 2 checklist, in Chinese; tick items as they complete.
 - `docs/week-1-acceptance.md` — Week 1 acceptance record.
+- `docs/week-2-acceptance.md` — Week 2 acceptance record, answering the six stage-acceptance questions.
 
 ## Working agreement and conventions
 

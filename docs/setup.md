@@ -12,7 +12,7 @@
 | Docker Desktop | 4.99.0，Engine 29.9.3，BuildKit |
 | Kubernetes | Docker Desktop，1 node，v1.36.4，context `docker-desktop` |
 | 命名空间 | `petclinic`（已设为当前 context 默认） |
-| 镜像 | 当前 `petclinic:v12`；历史 `petclinic:dev`、`v2`–`v11`，`petclinic:v3`（下游 harness），非 root 10001 |
+| 镜像 | 当前 `petclinic:v13`；历史 `petclinic:dev`、`v2`–`v12`，`petclinic:v3`（下游 harness），非 root 10001 |
 
 ## 1. 仓库与 CLI
 
@@ -869,9 +869,67 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 - HALF_OPEN 的判定看的是放行探针的失败率：2 成功 + 1 失败 = 33% < 50%，所以回到 CLOSED，而不是因为“有一次失败”就重新打开。
 - HTTP 200 会掩盖降级；Week 3 接指标时要单独统计 `degraded=true` / `source=cache|default` / WARN 日志，否则 SLI 会把降级算成成功。
 
-状态：主应用 `petclinic:v12`（revision 19，Pod `petclinic-6fb499d596-hlcfr`）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
+状态（4.18 实验时）：主应用 `petclinic:v12`（revision 19，Pod `petclinic-6fb499d596-hlcfr`）1 副本，下游 `petclinic:v3` 1 副本；熔断器 CLOSED；HPA 仍暂停。
 
-下一步：级联故障负载测试；完成后恢复 HPA。
+### 4.19 级联故障负载测试
+
+目标：验证慢下游会不会级联到主应用的其他接口。重点是看 `/owners/1`（不依赖下游）在 `/demo/call?mode=slow&delayMs=2000` 压测期间是否仍保持基线延迟，以及主应用的 CPU、线程数是否被慢调用拖爆。
+
+方法：
+
+- 主应用 1 副本，HPA 暂停。
+- `degrade-client` 作为 loadgen：5 个 worker，每个请求后 `sleep 0.1`，持续 30 秒，打 `petclinic:80/demo/call?mode=slow&delayMs=2000`。
+- `canary-client` 作为独立探针：每 0.5 秒打一次 `petclinic:80/owners/1`，记录 30 秒。
+- 基线（2026-11-29）：`/owners/1` 首次 0.206 秒（冷连接），之后 6–13ms；`/demo/call?mode=ok` 2–6ms；`jvm.threads.live=31`；熔断 CLOSED；petclinic CPU 3m、内存 286Mi。
+
+第一次压测（v12，2026-11-29）：
+
+| 指标 | 结果 |
+|---|---|
+| 请求总数 | 1204 |
+| HTTP | 1203 × 200，1 × 500 |
+| ≥1 秒 | 8 条 |
+| 最慢 | 2.006s |
+| canary | 57/57 200，最慢 14.8ms，≥100ms 0 条 |
+| petclinic CPU / 内存 | 116m / 315Mi |
+| `jvm.threads.live` | 33（基线 31） |
+| 熔断 | OPEN、`slowCallRate=100%`、`slowCalls=3`、`failedCalls=0`、`notPermittedCalls=48` |
+| 事件 | 48 × `NOT_PERMITTED`、48 × `IGNORED_ERROR`、3 × `SUCCESS`、1 × `HALF_OPEN → OPEN` |
+
+500 的根因与修复：
+
+- 500 发生在 `/demo/call`，耗时 15ms。日志是 `java.lang.IllegalAccessException: ... FallbackMethod cannot access a member of DownstreamClient with modifiers ""`。
+- 原因：`fallback` 是包级私有。Resilience4j 2.4.0 的 `FallbackMethod.invoke` 会临时 `makeAccessible`，调用完再 `setAccessible(false)`；`Method` 对象是静态缓存、所有线程共享。并发下，一个线程重置了 accessible，另一个线程正在 `invoke`，就触发 `IllegalAccessException`，被包装成 `UndeclaredThrowableException`，最终变成 500。
+- 修复：把 `fallback` 改成 `public`；public 方法不依赖 `setAccessible(true)`，即使别的线程把它重置为 false，访问检查也能通过。镜像升级到 `petclinic:v13`。
+
+复测（v13，2026-11-29）：
+
+| 指标 | 结果 |
+|---|---|
+| 请求总数 | 1234 |
+| HTTP | 1234 × 200，0 × 500 |
+| ≥1 秒 | 7 条 |
+| 最慢 | 2.008s |
+| canary | 58/58 200，最慢 219ms（首次冷连接），其余 13–15ms，≥100ms 1 条（就是冷连接） |
+| `IllegalAccessException` | 0 |
+| 熔断最终 | HALF_OPEN，窗口 0（压测结束后 10 秒从 OPEN 自动转 HALF_OPEN，没有探针） |
+
+一个预热小插曲：v13 复测前连续 5 次 `mode=ok` 会用光 RateLimiter 的 2 次/秒许可，紧接着的 `mode=slow` 预热被限流，返回 `source=default`、`error=RequestNotPermitted`、`circuit=CLOSED`。所以这轮 `slow` 缓存是压测中前几次成功慢调用才建立的；预热需要错开时间或检查返回值。
+
+关键结论：
+
+- 没有级联：慢下游只影响 `/demo/call`；`/owners/1` 在压测期间仍是 13–15ms，57/57 和 58/58 全部 200。唯一的 219ms 是 canary 的首次冷连接，不是故障。
+- Bulkhead（2 并发）+ RateLimiter（2 次/秒）+ slow-call 熔断把慢调用限制在少数：1200+ 请求里只有 7–8 次真正等了 2 秒，其余都是快速 200 降级。
+- 主应用 CPU 116m、线程 33（基线 31），没有被慢调用拖爆；这就是“故障隔离”而不是“故障传播”。
+- 熔断由慢调用率触发，不是错误率：`slowCallRate=100%`、`failedCalls=0`。HALF_OPEN 的 3 个慢探针虽然成功，但慢调用率仍是 100%，所以回到 OPEN；“慢”对调用方仍然是不健康。
+- 事件缓冲区默认 100 条：高并发 `NOT_PERMITTED` 会把更早的 `CLOSED → OPEN`、`OPEN → HALF_OPEN` 挤掉。长压测要看完整状态机，得在压测期间采样，或调大事件缓冲区。
+- 500 是真实的并发 bug，不是网络偶发；包级私有的 fallback 在 Resilience4j 反射调用下有 `setAccessible` 竞态。改成 public 后，同一压测复测 0 个 500。
+- 预热缓存和 RateLimiter 会互相影响：连续快速预热会把许可用光，后面的预热请求走降级而不是下游；预热要错开，或检查 `source` 是否符合预期。
+- 单节点、单副本下验证；恢复 HPA 后，每个 Pod 的缓存和熔断状态是独立的，新 Pod 冷启动时级联行为会不同，需要重新观察。
+
+状态：主应用 `petclinic:v13`（revision 20，Pod `petclinic-6cbc47b66f-2zszv`）1 副本，下游 `petclinic:v3` 1 副本；HPA 已从 `k8s/hpa.yml` 恢复（`cpu: 1%/70%`，1–5 副本）。
+
+下一步：进入 Week 3。
 
 ## 5. 测试
 
@@ -901,4 +959,6 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 12. Resilience4j Bulkhead：已完成（见 4.16；2 并发、快速拒绝、熔断忽略 BulkheadFullException）。
 13. Resilience4j Rate Limiting：已完成（见 4.17；2 次/秒、事件订阅开关）。
 14. Graceful Degradation：已完成（见 4.18；缓存/默认两级兜底、source/degraded 字段）。
-15. 下一步：级联故障负载测试；完成后恢复 HPA。
+15. 级联故障负载测试：已完成（见 4.19；慢下游压测 canary 无退化，修复 fallback 并发 500）。
+16. Week 2 验收：已完成（见 `docs/week-2-acceptance.md`）。
+17. 恢复 HPA：已完成（`kubectl apply -n petclinic -f k8s/hpa.yml`；`cpu: 1%/70%`，1–5 副本）；进入 Week 3。
