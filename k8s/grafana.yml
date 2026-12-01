@@ -59,6 +59,9 @@ metadata:
     app: grafana
 spec:
   replicas: 1
+  # 同 Prometheus：单副本 + RWO 数据目录，避免滚动更新时两个实例同时写 SQLite。
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: grafana

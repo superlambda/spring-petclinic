@@ -1168,7 +1168,81 @@ curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-red
 
 状态（2026-12-01）：主应用 `petclinic:v16`（revision 23，Pod `petclinic-6bb4b6f488-g6b76`）1 副本；Prometheus 1 个 `up` target；Grafana 已加载 `PetClinic RED` 的 6 个面板；HPA `cpu: 1%/70%`，1–5 副本。
 
-下一步：先做 Prometheus 告警（5xx、p99、降级比例、熔断 OPEN）和第一个 SLO，直接复用 Dashboard 指标；之后再做 OpenTelemetry 链路追踪。
+下一步：Prometheus 告警（见 4.23），然后是第一个 SLO。
+
+### 4.23 Prometheus 告警规则（Week 3）
+
+目标：把 RED Dashboard 里“看”的指标变成“会响”的告警——5xx 比例、p99 延迟、降级比例、熔断 OPEN。先只用 Prometheus 原生 alerting（`rule_files` + `/api/v1/alerts`），不接 Alertmanager，把判断逻辑和阈值跑通。
+
+实现：
+
+- `k8s/prometheus-rules.yml`：ConfigMap `prometheus-rules`，规则组 `petclinic-alerts`，4 条 alerting rules。
+- `k8s/prometheus.yml`：新增 `rule_files: /etc/prometheus/rules/*.yml`；Deployment 挂载 rules ConfigMap 到 `/etc/prometheus/rules`。
+- 表达式沿用 Dashboard 口径：排除 `/actuator/.*`、`/livez`、`/readyz`；比率类告警加流量下限 `> 0.05 req/s`，避免低流量时一两个请求就把比例打爆。
+- 熔断告警不用 `for`，用 `keep_firing_for: 1m`：OPEN 只持续 10s 就自动转 HALF_OPEN，`for: 1m` 几乎永远等不到；`keep_firing_for` 让告警在状态抖动时保留 1 分钟尾窗。
+
+| 告警 | 表达式口径 | 阈值 / 持续 |
+|---|---|---|
+| `PetClinicHigh5xxRatio` | 5xx 速率 / 全部请求速率 | > 5%，`for: 2m` |
+| `PetClinicP99LatencyHigh` | `histogram_quantile(0.99, ...)` | > 300ms，`for: 2m` |
+| `PetClinicHighDegradedRatio` | `degraded_total` / `/demo/call` 请求数 | > 20%，`for: 2m` |
+| `PetClinicDownstreamCircuitBreakerOpen` | `state="open" == 1`，按 pod 取 max | 立即，`keep_firing_for: 1m` |
+
+部署：
+
+```bash
+kubectl apply -f k8s/prometheus-rules.yml
+kubectl apply -f k8s/prometheus.yml
+kubectl rollout status deployment/prometheus -n monitoring
+```
+
+插曲：RollingUpdate 撞上 TSDB 文件锁（2026-12-01）：
+
+- 现象：`rollout status` 一直停在 `Waiting for deployment "prometheus" rollout to finish: 1 old replicas are pending termination...`；新 Pod `CrashLoopBackOff`。
+- 日志：`Fatal error ... opening storage failed: lock DB directory: resource temporarily unavailable`。
+- 原因：默认 `RollingUpdate`（`maxSurge: 25%`）先起新 Pod、等它 Ready 再退旧 Pod；新旧两个 Pod 在同一节点上都能挂载同一个 RWO PVC（RWO 是节点级限制，不是 Pod 级），但 Prometheus 的 TSDB 对数据目录加独占文件锁，新 Pod 拿不到锁就退出；旧的等新的 Ready，新的等旧的释放锁 → 死锁。
+- 修复：Prometheus Deployment 加 `strategy: Recreate`（先退旧、再起新），代价是几秒抓取空窗；同时给 `k8s/grafana.yml` 加同样策略（单副本 + RWO + SQLite 有同类风险）。
+- 注意：`k8s/grafana.yml` 含 `__PROMETHEUS_URL__` 占位符，必须按 4.21 的 sed 渲染方式 apply，不能直接 `kubectl apply -f k8s/grafana.yml`。
+
+验证规则已加载：
+
+```bash
+curl -sS localhost:9090/api/v1/rules | python3 -I -c "
+import sys, json
+for g in json.load(sys.stdin)['data']['groups']:
+    for r in g['rules']:
+        print(r['name'], '|', r['type'], '|', r['state'])
+"
+```
+
+结果：4 条 alerting rule 全部 `inactive`；规则组 `petclinic-alerts` 每 15 秒求值一次。
+
+告警触发实验（2026-12-01）：
+
+| 实验 | 流量命令 | 结果 |
+|---|---|---|
+| 5xx | `for i in $(seq 1 200); do curl -s -o /dev/null localhost:8080/oups; sleep 0.2; done` | firing，摘要值 99.5% |
+| p99 | `for i in $(seq 1 180); do curl -s -o /dev/null 'localhost:8080/demo/call?mode=slow&delayMs=400'; sleep 0.5; done` | firing，498ms |
+| 降级 | `for i in $(seq 1 90); do curl -s 'localhost:8080/demo/call?mode=error' > /dev/null; sleep 0.5; done` | firing，100% |
+| 熔断 OPEN | 同上，熔断器 `CLOSED → OPEN` | firing（critical） |
+
+说明：观察器是在告警已经 `pending` 一段时间后才启动的，所以截图里的 `pending → firing` 间隔看起来不足 2 分钟；`for: 2m` 的计时从流量开始后的第一次求值就已经开始。
+
+补充：降级实验期间 p99 也被抬到 1.82s——`mode=error` 时客户端重试 3 次（500ms + 1s 退避），`/demo/call` 自身耗时约 1.5s；延迟指标反映的是用户实际等待时间。
+
+关键结论：
+
+- 告警规则就是每 15 秒执行一次 PromQL；`pending` 是还在攒 `for` 时长，`firing` 才是通知条件。
+- `rate(...[5m])` 有惯性：故障停止后告警仍会 firing 几分钟，恢复也滞后；时间窗口是平滑和灵敏度的权衡。
+- 比率告警必须有流量下限；否则低流量时一两个失败就超过阈值，告警变噪声。
+- 降级与 5xx 必须分开统计：降级是 HTTP 200，5xx 面板和 5xx 告警都看不到它。
+- 熔断 OPEN 是瞬态信号（本实例 10s 后自动 HALF_OPEN）；持续反映用户受影响的是降级比例和 `not_permitted` 调用增长。`keep_firing_for` 只抑制抖动，不改变信号本身。
+- 有状态单副本 + RWO 单盘必须用 `Recreate`；默认 `RollingUpdate` 会因应用级文件锁死锁。RWO 是节点级限制，挡不住同节点上的两个 Pod 同时挂载。
+- 没有 Alertmanager 时，告警只存在于 Prometheus 的 `/alerts` 和 API；路由、去重、静默、通知渠道都是 Alertmanager 的职责，后续可以再引入。
+
+状态（2026-12-01）：主应用 `petclinic:v16`（revision 23，Pod `petclinic-6bb4b6f488-g6b76`）1 副本；Prometheus v3.16.0（Pod `prometheus-558b666975-jmr6r`，`strategy: Recreate`）1 副本，4 条告警已加载并逐条验证 firing；Grafana 13.3.2 1 副本；HPA `cpu: 1–2%/70%`，1–5 副本。
+
+下一步：定义第一个 SLO（可用性 = 非降级成功请求比例，延迟 p99 < 300ms）、计算 Error Budget，并写 recording rules 和 Grafana 面板。
 
 ## 5. 测试
 
@@ -1203,4 +1277,5 @@ curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-red
 17. 恢复 HPA：已完成（`kubectl apply -n petclinic -f k8s/hpa.yml`；`cpu: 1%/70%`，1–5 副本）；进入 Week 3。
 18. Prometheus Metrics 端点：已完成（见 4.20；`petclinic:v14`，`/actuator/prometheus` 返回 200）。
 19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）。
-20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）；下一步告警与 SLO。
+20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）。
+21. Prometheus 告警：已完成（见 4.23；4 条规则逐条验证 firing；`Recreate` 修复 TSDB 文件锁死锁）；下一步 SLO。

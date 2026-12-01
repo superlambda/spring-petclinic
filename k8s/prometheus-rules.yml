@@ -1,0 +1,79 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: prometheus-rules
+  namespace: monitoring
+data:
+  petclinic-rules.yml: |
+    groups:
+      - name: petclinic-alerts
+        rules:
+          # 5xx 比例：错误预算视角的“硬错误”。降级响应是 HTTP 200，不会触发这条。
+          - alert: PetClinicHigh5xxRatio
+            expr: |
+              (
+                sum(rate(http_server_requests_seconds_count{application="petclinic",status=~"5..",uri!~"/actuator/.*|/livez|/readyz"}[5m]))
+                /
+                sum(rate(http_server_requests_seconds_count{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m]))
+              ) > 0.05
+              and
+              sum(rate(http_server_requests_seconds_count{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m])) > 0.05
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "PetClinic 5xx 比例过高：{{ $value | humanizePercentage }}"
+              description: >-
+                过去 5 分钟 5xx 请求占全部请求的比例超过 5%，并已持续 2 分钟。
+                先按 uri 标签定位出错的端点，再看应用日志和最近一次发布。
+
+          # p99 延迟：和 Week 3 的延迟 SLO（99% < 300ms）保持同一口径。
+          # 分母加了流量下限，避免夜里两三个请求的抖动就触发告警。
+          - alert: PetClinicP99LatencyHigh
+            expr: |
+              histogram_quantile(0.99,
+                sum by (le) (rate(http_server_requests_seconds_bucket{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m]))
+              ) > 0.3
+              and
+              sum(rate(http_server_requests_seconds_count{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m])) > 0.05
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "PetClinic p99 延迟超过 300ms：{{ $value | humanizeDuration }}"
+              description: >-
+                过去 5 分钟 p99 延迟超过 300ms 并持续 2 分钟。
+                结合 p95 面板与 resilience4j 的 slow-call 指标，区分是下游慢调用还是应用/数据库本身。
+
+          # 降级比例：HTTP 200 也可能“业务上失败”，5xx 面板看不到。
+          # 分子是 fallback 计数器，分母是 /demo/call 的请求数。
+          - alert: PetClinicHighDegradedRatio
+            expr: |
+              (
+                sum(rate(petclinic_downstream_degraded_total{application="petclinic"}[5m]))
+                /
+                sum(rate(http_server_requests_seconds_count{application="petclinic",uri="/demo/call"}[5m]))
+              ) > 0.2
+              and
+              sum(rate(http_server_requests_seconds_count{application="petclinic",uri="/demo/call"}[5m])) > 0.05
+            for: 2m
+            labels:
+              severity: warning
+            annotations:
+              summary: "下游降级比例过高：{{ $value | humanizePercentage }}"
+              description: >-
+                降级响应是 HTTP 200，不会计入 5xx，所以需要单独的 SLI。
+                检查 /demo/call 返回里的 degraded、source、error、circuit 字段，以及 petclinic-downstream 的 Pod 状态。
+
+          # 熔断 OPEN：立即触发。OPEN 只持续 10s 就会自动转 HALF_OPEN，
+          # 加 for 反而几乎永远等不到；keep_firing_for 让它在状态抖动时保持告警 1 分钟。
+          - alert: PetClinicDownstreamCircuitBreakerOpen
+            expr: max by (namespace, pod) (resilience4j_circuitbreaker_state{application="petclinic",name="downstream",state="open"}) == 1
+            keep_firing_for: 1m
+            labels:
+              severity: critical
+            annotations:
+              summary: "downstream 熔断器 OPEN（pod {{ $labels.pod }}）"
+              description: >-
+                熔断器 OPEN 时调用被拒绝并直接走 fallback。检查下游服务是否恢复；
+                wait-duration-in-open-state=10s，之后会自动进入 HALF_OPEN 试探。
