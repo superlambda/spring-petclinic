@@ -12,7 +12,7 @@
 | Docker Desktop | 4.99.0，Engine 29.9.3，BuildKit |
 | Kubernetes | Docker Desktop，1 node，v1.36.4，context `docker-desktop` |
 | 命名空间 | `petclinic`（应用，已设为当前 context 默认）；`monitoring`（Prometheus/Grafana） |
-| 镜像 | 当前 `petclinic:v14`；历史 `petclinic:dev`、`v2`–`v13`，`petclinic:v3`（下游 harness），非 root 10001 |
+| 镜像 | 当前 `petclinic:v16`；历史 `petclinic:dev`、`v2`–`v15`，`petclinic:v3`（下游 harness），非 root 10001 |
 | 监控栈 | Prometheus v3.16.0、Grafana 13.3.2，`monitoring` 命名空间各 1 副本；UI 通过 `kubectl port-forward` 访问 |
 
 ## 1. 仓库与 CLI
@@ -1108,6 +1108,68 @@ curl -sS -u admin:admin "localhost:3000/api/datasources/uid/${DS_UID}/health"
 
 下一步：用 PromQL 建 RED Dashboard，补 p99 直方图和降级计数器（v15），然后做告警、SLO 和故障演练。
 
+### 4.22 RED Dashboard（Week 3）
+
+目标：把请求量、错误率、p95/p99 延迟、降级比例和熔断器状态放进一个 Grafana Dashboard，并明确区分“HTTP 错误”和“降级成功”。
+
+实现：
+
+- `k8s/grafana-dashboard.json`：Dashboard UID `petclinic-red`，6 个面板。
+- `k8s/grafana.yml`：新增 `grafana-dashboard-provider` ConfigMap，`dashboards.yml` 指向 `/var/lib/grafana/dashboards`；Grafana Deployment 增加 provider 和 dashboard 两个挂载。
+- Dashboard JSON 通过命令打成 `grafana-dashboard-petclinic` ConfigMap；Grafana 启动时 provider 扫描挂载目录，按 UID 创建/更新 Dashboard。
+- 面板数据源用模板变量 `${datasource}`，当前值是 Prometheus 数据源 UID `PBFA97CFB590B2093`；如果 UID 变化，在 Dashboard 顶部重新选择 Prometheus。
+
+面板：
+
+| 面板 | 作用 |
+|---|---|
+| Request rate by URI | 按模板化 `uri` 看 RPS，排除 actuator 和探针 |
+| Latency p95 / p99 | 用 SLO 桶做 `histogram_quantile`，排除 actuator 和探针 |
+| HTTP 5xx error rate | 5xx 请求数 / 全部请求数 |
+| Downstream degraded ratio | 降级次数 / `/demo/call` 请求数 |
+| Circuit breaker state | `resilience4j_circuitbreaker_state`，1 = 当前状态 |
+| Downstream calls by outcome | successful / failed / ignored / not_permitted 的速率 |
+
+关键区分：
+
+- **HTTP 错误率**只看 `status=~"5.."`；降级响应是 HTTP 200 + `degraded=true`，不会进 5xx 面板。
+- **降级比例**的分子是 `petclinic_downstream_degraded_total`，分母是 `http_server_requests_seconds_count{uri="/demo/call"}`；两者都是 per-Pod，PromQL 默认按标签聚合。
+- **p95/p99** 只依赖 v16 的 SLO 桶（50ms–10s），300ms 这个桶是精确的，其他区间是线性插值；要更细的 p99 就再加 SLO 边界，而不是打开默认几何桶。
+- 熔断器状态和降级缓存都是 per-Pod；HPA 多副本时 Dashboard 会看到多条序列，告警要按 `pod` 聚合或取 `max`。
+
+部署命令：
+
+```bash
+kubectl create configmap grafana-dashboard-petclinic -n monitoring \
+  --from-file=petclinic-red.json=k8s/grafana-dashboard.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+PROM_SCHEME=http
+PROM_HOST=prometheus.monitoring.svc.cluster.local
+PROM_PORT=9090
+PROM_URL="${PROM_SCHEME}://${PROM_HOST}:${PROM_PORT}"
+
+sed "s|__PROMETHEUS_URL__|${PROM_URL}|" k8s/grafana.yml | kubectl apply -f -
+kubectl rollout status deployment/grafana -n monitoring
+```
+
+验证（2026-12-01）：
+
+```bash
+curl -sS -u admin:admin 'localhost:3000/api/search?query=PetClinic'
+curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-red
+```
+
+结果：
+
+- `PetClinic RED`，UID `petclinic-red`；
+- Dashboard 返回 6 个面板；
+- 浏览器打开 `localhost:3000/d/petclinic-red`，面板显示成功。
+
+状态（2026-12-01）：主应用 `petclinic:v16`（revision 23，Pod `petclinic-6bb4b6f488-g6b76`）1 副本；Prometheus 1 个 `up` target；Grafana 已加载 `PetClinic RED` 的 6 个面板；HPA `cpu: 1%/70%`，1–5 副本。
+
+下一步：先做 Prometheus 告警（5xx、p99、降级比例、熔断 OPEN）和第一个 SLO，直接复用 Dashboard 指标；之后再做 OpenTelemetry 链路追踪。
+
 ## 5. 测试
 
 ```bash
@@ -1140,4 +1202,5 @@ curl -sS -u admin:admin "localhost:3000/api/datasources/uid/${DS_UID}/health"
 16. Week 2 验收：已完成（见 `docs/week-2-acceptance.md`）。
 17. 恢复 HPA：已完成（`kubectl apply -n petclinic -f k8s/hpa.yml`；`cpu: 1%/70%`，1–5 副本）；进入 Week 3。
 18. Prometheus Metrics 端点：已完成（见 4.20；`petclinic:v14`，`/actuator/prometheus` 返回 200）。
-19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）；下一步 Dashboard/SLI。
+19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）。
+20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）；下一步告警与 SLO。

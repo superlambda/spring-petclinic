@@ -30,6 +30,7 @@ import io.github.resilience4j.circuitbreaker.CircuitBreakerRegistry;
 import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.github.resilience4j.retry.annotation.Retry;
+import io.micrometer.core.instrument.MeterRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -59,6 +60,8 @@ public class DownstreamClient {
 
 	private final CircuitBreakerRegistry circuitBreakerRegistry;
 
+	private final MeterRegistry meterRegistry;
+
 	private final String host;
 
 	private final int port;
@@ -70,12 +73,13 @@ public class DownstreamClient {
 	 */
 	private final Map<String, CachedResponse> lastKnownGood = new ConcurrentHashMap<>();
 
-	public DownstreamClient(CircuitBreakerRegistry circuitBreakerRegistry,
+	public DownstreamClient(CircuitBreakerRegistry circuitBreakerRegistry, MeterRegistry meterRegistry,
 			@Value("${demo.downstream.host:localhost}") String host, @Value("${demo.downstream.port:8081}") int port,
 			@Value("${demo.downstream.connect-timeout-ms:500}") long connectTimeoutMs,
 			@Value("${demo.downstream.read-timeout-ms:1000}") long readTimeoutMs,
 			@Value("${demo.degradation.max-stale-ms:300000}") long maxStaleMs) {
 		this.circuitBreakerRegistry = circuitBreakerRegistry;
+		this.meterRegistry = meterRegistry;
 		this.host = host;
 		this.port = port;
 		this.maxStaleMs = maxStaleMs;
@@ -121,10 +125,18 @@ public class DownstreamClient {
 		long ageMs = (cached != null) ? Duration.between(cached.cachedAt(), now).toMillis() : -1;
 		boolean cacheUsable = cached != null && ageMs <= this.maxStaleMs;
 
+		String source = cacheUsable ? "cache" : "default";
+		// 降级计数器：HTTP 200 不等于成功，SLI 需要单独统计降级比例
+		String modeTag = switch (mode) {
+			case "ok", "slow", "error" -> mode;
+			default -> "other";
+		};
+		this.meterRegistry.counter("petclinic.downstream.degraded", "source", source, "mode", modeTag).increment();
+
 		Map<String, Object> result = new LinkedHashMap<>();
 		result.put("status", "degraded");
 		result.put("degraded", true);
-		result.put("source", cacheUsable ? "cache" : "default");
+		result.put("source", source);
 		result.put("mode", mode);
 		result.put("delayMs", delayMs);
 		result.put("data", cacheUsable ? cached.body() : SAFE_DEFAULT);
@@ -136,7 +148,7 @@ public class DownstreamClient {
 		result.put("cause", (ex.getCause() != null) ? ex.getCause().getClass().getSimpleName() : "none");
 		String circuitState = this.circuitBreakerRegistry.circuitBreaker("downstream").getState().name();
 		result.put("circuit", circuitState);
-		log.warn("downstream degraded: mode={}, source={}, error={}, circuit={}, ageMs={}", mode, result.get("source"),
+		log.warn("downstream degraded: mode={}, source={}, error={}, circuit={}, ageMs={}", mode, source,
 				ex.getClass().getSimpleName(), circuitState, ageMs);
 		return result;
 	}

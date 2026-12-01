@@ -191,8 +191,8 @@
 
 - [x] 为应用暴露 Prometheus Metrics。
 - [x] 部署 Prometheus 和 Grafana。
-- [ ] 建立服务监控 Dashboard。
-- [ ] 监控请求量、错误率和响应延迟。
+- [x] 建立服务监控 Dashboard。
+- [x] 监控请求量、错误率和响应延迟。
 - [ ] 集成 OpenTelemetry，实现分布式链路追踪。
 - [ ] 配置服务异常和高延迟告警。
 - [ ] 为应用定义至少一个 SLO。
