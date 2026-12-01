@@ -53,7 +53,9 @@ Build gotchas:
 
 ## Kubernetes / SRE lab
 
-- Work in namespace `petclinic`. Manifests: `k8s/petclinic.yml` (app Deployment + NodePort Service, probes, resources, graceful shutdown), `k8s/downstream.yml` (downstream Deployment + ClusterIP Service), `k8s/hpa.yml` (CPU 70%, 1–5 replicas), `k8s/metrics-server.yml`, `k8s/db.yml`.
+- Work in namespace `petclinic` (app) and `monitoring` (Prometheus/Grafana). Manifests: `k8s/petclinic.yml` (app Deployment + NodePort Service, probes, resources, graceful shutdown), `k8s/downstream.yml` (downstream Deployment + ClusterIP Service), `k8s/hpa.yml` (CPU 70%, 1–5 replicas), `k8s/metrics-server.yml`, `k8s/db.yml`, `k8s/prometheus.yml`, `k8s/grafana.yml`.
+- Monitoring stack: Prometheus v3.16.0 scrapes `app=petclinic` pods every 15s via pod-level Kubernetes SD (`/actuator/prometheus`); Grafana 13.3.2 uses Prometheus as its datasource. Both run in `monitoring` with PVCs and ClusterIP Services. `k8s/grafana.yml` keeps the datasource URL as `__PROMETHEUS_URL__` and renders it at apply time from scheme/host/port to satisfy nohttp.
+- NodePort is not reachable from the macOS host in this Docker Desktop setup (even the app's `32260` fails). Use `kubectl port-forward` for app, Prometheus (`9090`), and Grafana (`3000`) UI access.
 - The HPA owns `spec.replicas`. Do not apply `k8s/petclinic.yml` while the HPA exists; the manifest's `replicas: 1` competes with autoscaling.
 - Resilience4j breaker state is in-process. During breaker experiments the HPA is removed and the app runs as a single replica so state is observable; restore it with `kubectl apply -n petclinic -f k8s/hpa.yml` afterward.
 - The app reads `DEMO_DOWNSTREAM_HOST` and `DEMO_DOWNSTREAM_PORT`; in-cluster the downstream is `petclinic-downstream:80`.

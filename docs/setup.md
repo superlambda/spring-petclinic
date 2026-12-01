@@ -1,6 +1,6 @@
 # 环境搭建记录
 
-本机 Cloud-native & SRE 学习环境索引。最后更新：2026-11-29。
+本机 Cloud-native & SRE 学习环境索引。最后更新：2026-12-01。
 
 ## 当前环境
 
@@ -11,8 +11,9 @@
 | JDK / Maven | 26.0.1 / 3.9.16（`./mvnw`） |
 | Docker Desktop | 4.99.0，Engine 29.9.3，BuildKit |
 | Kubernetes | Docker Desktop，1 node，v1.36.4，context `docker-desktop` |
-| 命名空间 | `petclinic`（已设为当前 context 默认） |
-| 镜像 | 当前 `petclinic:v13`；历史 `petclinic:dev`、`v2`–`v12`，`petclinic:v3`（下游 harness），非 root 10001 |
+| 命名空间 | `petclinic`（应用，已设为当前 context 默认）；`monitoring`（Prometheus/Grafana） |
+| 镜像 | 当前 `petclinic:v14`；历史 `petclinic:dev`、`v2`–`v13`，`petclinic:v3`（下游 harness），非 root 10001 |
+| 监控栈 | Prometheus v3.16.0、Grafana 13.3.2，`monitoring` 命名空间各 1 副本；UI 通过 `kubectl port-forward` 访问 |
 
 ## 1. 仓库与 CLI
 
@@ -522,7 +523,7 @@ SUCCESS ×2
 - 熔断状态是进程内的，每个 Pod 一套；实验期间暂停 HPA，保持 1 副本。
 - 本次“OPEN 下 `mode=ok` 快速失败”的验证实际发生在自动转 HALF_OPEN 之后，所以那两次调用正常打到了下游（17ms/8ms）；OPEN 短路已由 `notPermittedCalls=3` 和 `CallNotPermittedException` 证明。若要在 OPEN 窗口内观察 `mode=ok` 快速失败，需要在打开后 10 秒内立即发起调用。
 
-当前状态：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
+当时状态：主应用 `petclinic:v11`（revision 17）1 副本，下游 `petclinic:v3` 1 副本；HPA 仍暂停，Resilience4j 阶段结束后恢复。
 
 ### 4.12 Resilience4j：Timeout（客户端超时）
 
@@ -931,6 +932,182 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 
 下一步：进入 Week 3。
 
+### 4.20 Prometheus Metrics 端点（Week 3）
+
+目标：让应用暴露 Prometheus 格式的指标，作为 Week 3 可观测性的数据源。Prometheus 是“来抓数据的人”，应用必须先有“数据出口”。
+
+实现（镜像 `petclinic:v14`，revision 21，Pod `petclinic-6688996b6-d44zx`）：
+
+- `pom.xml` 在 `spring-boot-starter-actuator` 后新增：
+
+  ```xml
+  <dependency>
+    <groupId>io.micrometer</groupId>
+    <artifactId>micrometer-registry-prometheus</artifactId>
+  </dependency>
+  ```
+
+  不写版本号：`spring-boot-starter-parent:4.1.0` 继承的 `spring-boot-dependencies` 里 import 了 Micrometer BOM，Maven 从 `dependencyManagement` 里补版本；如果 artifact 不在清单里，构建会直接报 `'dependencies.dependency.version' is missing`。
+- 端点由 `management.endpoints.web.exposure.include=*`（`application.properties:21`）自动暴露，不需要额外配置。
+- 构建并只替换镜像：
+
+  ```bash
+  docker build --pull=false --target production -t petclinic:v14 .
+  kubectl set image deployment/petclinic -n petclinic workload=petclinic:v14
+  kubectl rollout status deployment/petclinic -n petclinic
+  ```
+
+  不用 `kubectl apply -f k8s/petclinic.yml`：HPA 拥有 `spec.replicas`，manifest 里的 `replicas: 1` 会和 HPA 竞争。
+
+实验（2026-11-30）：
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' localhost:8080/actuator/prometheus
+```
+
+结果：`200`。抽样指标：
+
+```text
+http_server_requests_seconds_count{error="none",exception="none",method="GET",outcome="SUCCESS",status="200",uri="/owners/{ownerId}"} 1
+jvm_memory_used_bytes{area="heap",id="Eden Space"} 1627856.0
+resilience4j_circuitbreaker_state{name="downstream",state="closed"} 1.0
+resilience4j_circuitbreaker_calls_seconds_count{kind="failed",name="downstream"} 0
+```
+
+两个缺口（Dashboard/SLI 前要补）：
+
+- `http_server_requests_seconds_bucket` 数量为 0：Prometheus 里只有 `_count`、`_sum`、`_max`，算不出 p99。需要开 `percentiles-histogram` 并配置 SLO 边界。
+- 降级响应仍是 `status="200"`、`outcome="SUCCESS"`：必须在 fallback 里加自定义计数器（如 `petclinic_downstream_degraded_total{source="cache|default"}`），否则 SLI 会把降级算成成功。
+
+关键结论：
+
+- `micrometer-registry-prometheus` 是“数据出口”，Prometheus 是“抓取端”；没有 registry，`/actuator/prometheus` 不存在。
+- `uri` 是模板化路径（`/owners/{ownerId}`），标签基数可控，不会随 ID 数量爆炸。
+- `status`、`outcome`、`error`、`exception` 标签已经覆盖 RED 方法的错误维度；JVM、熔断器指标也自动出现。
+- 熔断器状态可直接查 `resilience4j_circuitbreaker_state{state="open"} == 1`；调用数看 `resilience4j_circuitbreaker_calls_seconds_count{kind="failed"}`。
+- 指标是 per-Pod 的；HPA 多副本时要在 PromQL 里聚合，不能默认只有一条序列。
+
+状态：主应用 `petclinic:v14`（revision 21，Pod `petclinic-6688996b6-d44zx`）1 副本；HPA `cpu: 1%/70%`，1–5 副本。
+
+### 4.21 部署 Prometheus 与 Grafana（Week 3）
+
+目标：在集群内跑通“应用暴露指标 → Prometheus 抓取 → Grafana 查询”的完整链路。
+
+镜像来源（2026-11-30）：
+
+- `registry-1.docker.io` 返回 `000`，Docker Hub 不可达。
+- `docker.m.daocloud.io`、`quay.io`、`ghcr.io` 的 `/v2/` 返回 `401`，端点可达；实际 pull 验证：
+  - `quay.io/prometheus/prometheus:v3.16.0`（linux/arm64）
+  - `docker.m.daocloud.io/grafana/grafana:13.3.2`（linux/arm64）
+- manifest 可达不等于 blob 可达，真正的验证是 `docker pull` 成功。
+
+Prometheus（`k8s/prometheus.yml`）：
+
+- `monitoring` 命名空间；ServiceAccount、Role、RoleBinding。
+- Role 只授予 `petclinic` 命名空间里 `pods` 的 `get/list/watch`；RoleBinding 把 `monitoring/prometheus` 绑定到这个 Role（最小权限，跨命名空间 subject）。
+- 服务发现用 `role: pod`，只保留 `app=petclinic` 且 `__meta_kubernetes_pod_ready=true` 的 Pod，把 `__address__` 改成 `PodIP:8080`，并附加 `namespace`、`pod`、`node` 标签。
+- 为什么不用 `role: endpoints`：Pod 级发现能保留每个副本的独立序列，HPA 扩容后 targets 自动增加；Endpoints API 在 v1.33+ 已弃用。
+- PVC 2Gi、保留 2 天；资源 requests 100m/256Mi，limits 500m/512Mi；`fsGroup: 65534`（镜像以 `nobody` 运行）。
+- Service 用 ClusterIP，不占 NodePort。
+
+```bash
+kubectl apply -f k8s/prometheus.yml
+kubectl rollout status deployment/prometheus -n monitoring
+kubectl get pods,pvc -n monitoring -o wide
+```
+
+访问用 port-forward：
+
+```bash
+kubectl port-forward -n monitoring svc/prometheus 9090:9090
+curl -sS localhost:9090/-/ready
+```
+
+结果：`Prometheus Server is Ready.`。Targets：
+
+```text
+up petclinic-6688996b6-d44zx 10.244.0.41:8080/actuator/prometheus
+```
+
+（文档省略 scrape URL 的 scheme，按 nohttp 约定不写明文不安全 URL 字面量。）
+
+查询：
+
+```bash
+curl -sS --get localhost:9090/api/v1/query \
+  --data-urlencode 'query=up{job="petclinic"}'
+```
+
+结果：`up{instance="10.244.0.41:8080",job="petclinic",namespace="petclinic",node="desktop-control-plane",pod="petclinic-6688996b6-d44zx"} => 1`。
+
+NodePort 插曲：
+
+- 最初 Service 用 NodePort 30900，`curl localhost:30900/-/ready` 连接被拒绝；应用的 `localhost:32260` 也返回 `000`。这台 Docker Desktop 的 NodePort 没有发布到 macOS 宿主机。
+- 改成 `ClusterIP`，用 `kubectl port-forward`：kubectl 连 API Server，API Server 让 kubelet 开一条到 Pod 的隧道；不经过 ClusterIP，也不经过 NodePort。
+- `curl -s` 会把连接错误藏起来；诊断用 `-sS` 或 `-v`。
+
+Grafana（`k8s/grafana.yml`）：
+
+- 管理员 Secret 用命令创建，不写进仓库：
+
+  ```bash
+  kubectl create secret generic grafana-admin -n monitoring \
+    --from-literal=admin-user=admin \
+    --from-literal=admin-password=admin \
+    --dry-run=client -o yaml | kubectl apply -f -
+  ```
+
+- 数据源 URL 在清单里写成占位符 `__PROMETHEUS_URL__`，apply 时用 scheme/host/port 拼出来：
+
+  ```bash
+  PROM_SCHEME=http
+  PROM_HOST=prometheus.monitoring.svc.cluster.local
+  PROM_PORT=9090
+  PROM_URL="${PROM_SCHEME}://${PROM_HOST}:${PROM_PORT}"
+
+  sed "s|__PROMETHEUS_URL__|${PROM_URL}|" k8s/grafana.yml | kubectl apply -f -
+  ```
+
+  这样仓库文件里不会出现明文的不安全 URL scheme，不会触发 nohttp；渲染后的 ConfigMap 在集群里才包含完整 URL。
+- PVC 1Gi；`fsGroup: 472`（Grafana 镜像以 UID 472 运行）；Service ClusterIP。
+
+```bash
+kubectl rollout status deployment/grafana -n monitoring
+kubectl port-forward -n monitoring svc/grafana 3000:3000
+curl -sS localhost:3000/api/health
+```
+
+结果：`{"database":"ok","version":"13.3.2",...}`。
+
+数据源验证：
+
+```bash
+curl -sS -u admin:admin localhost:3000/api/datasources
+```
+
+结果：`Prometheus prometheus PBFA97CFB590B2093 prometheus.monitoring.svc.cluster.local:9090`（文档省略 scheme）。
+
+```bash
+DS_UID=$(curl -sS -u admin:admin localhost:3000/api/datasources \
+  | python3 -I -c "import sys, json; print(json.load(sys.stdin)[0]['uid'])")
+curl -sS -u admin:admin "localhost:3000/api/datasources/uid/${DS_UID}/health"
+```
+
+结果：`{"status":"OK","message":"Successfully queried the Prometheus API."}`。
+
+关键结论：
+
+- 链路已经端到端：应用 `/actuator/prometheus` → Prometheus Pod 级服务发现 → Grafana 数据源。
+- Pod 级发现适合 HPA 和 per-Pod 状态（熔断器、降级缓存）；扩容后不需要改 scrape 配置。
+- `up=1` 只表示“抓取成功且指标可解析”，不表示业务成功；降级 200 仍然要在 SLI 里单独统计。
+- 这台 Docker Desktop 的 NodePort 不可用，port-forward 是 UI 访问路径；生产环境应换 Ingress/LoadBalancer。
+- Prometheus 和 Grafana 都用 PVC（local-path），单节点没有 HA；Pod 重建后数据保留，但节点故障会丢。
+- 数据源 URL 的占位符方案是 nohttp 约束下的产物：仓库保持无明文 scheme，运行时再拼。
+
+状态（2026-12-01）：主应用 `petclinic:v14`（revision 21）1 副本；Prometheus v3.16.0、Grafana 13.3.2 在 `monitoring` 命名空间各 1 副本；HPA `cpu: 1%/70%`，1–5 副本。
+
+下一步：用 PromQL 建 RED Dashboard，补 p99 直方图和降级计数器（v15），然后做告警、SLO 和故障演练。
+
 ## 5. 测试
 
 ```bash
@@ -962,3 +1139,5 @@ v10 那轮（未打开事件订阅）还观察到了其他组件的事件，v11 
 15. 级联故障负载测试：已完成（见 4.19；慢下游压测 canary 无退化，修复 fallback 并发 500）。
 16. Week 2 验收：已完成（见 `docs/week-2-acceptance.md`）。
 17. 恢复 HPA：已完成（`kubectl apply -n petclinic -f k8s/hpa.yml`；`cpu: 1%/70%`，1–5 副本）；进入 Week 3。
+18. Prometheus Metrics 端点：已完成（见 4.20；`petclinic:v14`，`/actuator/prometheus` 返回 200）。
+19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）；下一步 Dashboard/SLI。

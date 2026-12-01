@@ -189,8 +189,8 @@
 
 #### 2. 动手实践
 
-- [ ] 为应用暴露 Prometheus Metrics。
-- [ ] 部署 Prometheus 和 Grafana。
+- [x] 为应用暴露 Prometheus Metrics。
+- [x] 部署 Prometheus 和 Grafana。
 - [ ] 建立服务监控 Dashboard。
 - [ ] 监控请求量、错误率和响应延迟。
 - [ ] 集成 OpenTelemetry，实现分布式链路追踪。
