@@ -1405,7 +1405,78 @@ Jaeger UI：Service 选 `petclinic`，Operation 选 `http get /demo/call`。成�
 kubectl apply -n petclinic -f k8s/hpa.yml
 ```
 
-下一步：模拟一次生产故障，按“检测 → 定位 → 恢复 → 复盘”走一遍。
+### 4.26 生产故障演练：下游整体宕机（Week 3）
+
+目标：按“检测 → 定位 → 恢复 → 复盘”完整走一遍生产故障流程，验证 4.18–4.25 建立的降级、熔断、指标、告警、SLO 和链路追踪能否协同工作。完整复盘见 `docs/week-3-incident.md`。
+
+场景：把 `petclinic-downstream` 缩到 0 副本，模拟依赖服务完全不可用；应用侧以 1 次/秒调用 `/demo/call?mode=ok`。
+
+注入与恢复：
+
+```bash
+# 注入（记录时间）
+date '+%F %T'
+kubectl scale -n petclinic deploy/petclinic-downstream --replicas=0
+kubectl get pods -n petclinic -l app=petclinic-downstream
+
+# 恢复（记录时间）
+date '+%F %T'
+kubectl scale -n petclinic deploy/petclinic-downstream --replicas=1
+kubectl rollout status -n petclinic deploy/petclinic-downstream
+```
+
+负载（应用 Pod 内，演练期间保持运行）：
+
+```bash
+kubectl exec -n petclinic deploy/petclinic -- bash -c '
+for i in $(seq 1 1200); do
+  printf "%s " "$(date +%H:%M:%S)"
+  curl -s "localhost:8080/demo/call?mode=ok"
+  echo
+  sleep 1
+done'
+```
+
+时间线（UTC；本地时间 = UTC+8）：
+
+| 时间 | 事件 |
+|---|---|
+| 08:01:53 | 注入，下游缩到 0 |
+| 08:02:04 | 首个降级：`ResourceAccessException`，`circuit=CLOSED` |
+| 08:02:06 | 熔断 OPEN |
+| 08:02:34 | `PetClinicDownstreamCircuitBreakerOpen` firing |
+| 08:03:16 | `PetClinicHighDegradedRatio` 进入 pending |
+| 08:05:26 | `PetClinicHighDegradedRatio` firing |
+| 08:09:01 | 恢复，下游扩到 1 |
+| 08:09:23 | 新 Pod 首个成功响应 |
+| ~08:09:25–35 | 3 次成功探针后熔断 CLOSED（状态指标 08:09:51 首次显示 closed） |
+| 08:10:33 | critical 告警最后一个 firing 样本 |
+| 08:13:18 | warning 告警最后一个 firing 样本 |
+
+检测与定位：
+
+- 降级响应：`status=degraded`、`error=ResourceAccessException`（连接失败）或 `CallNotPermittedException`（熔断短路）、`circuit=OPEN`。
+- Prometheus：`resilience4j_circuitbreaker_state{state="open"} == 1`；降级计数器 `petclinic_downstream_degraded_total` 的 5m 速率；`slo:availability:ratio5m` 降到约 28.7%。
+- 告警：critical 41 秒到达；SLI 告警 3 分 33 秒到达（5m 窗口 + `for: 2m`）。浏览器打开 Prometheus 的 `/alerts` 页面（`localhost:9090`）可以直接看到 firing 列表。
+- Jaeger：健康 3 Span → 连接失败 2 Span（client `error=true`）→ OPEN 只剩根 Span → HALF_OPEN 探针又是 2 Span。
+- 日志：`kubectl logs -n petclinic deploy/petclinic | grep 'downstream degraded'`，日志里的 trace ID 可与 Jaeger 对照。
+
+结果：MTTD 41 秒（critical）、MTTR 7 分 30 秒（首个成功响应）；降级期间 HTTP 200，应用无重启、无 5xx。缓存兜底在 5 分钟后从 `source=cache` 退化为 `source=default`。
+
+两个真实插曲（详见复盘）：
+
+1. **COUNT_BASED 窗口的“残留子弹”**：07:37 的 `mode=error` 留下 3 次失败，07:54 加载循环第一次调用凑满 5 条（3 失败 + 2 成功 = 60%），熔断立即 OPEN。状态是 CLOSED，但 `failure_rate=-1` 说明样本不足；COUNT_BASED 窗口不会随时间过期。
+2. **两个负载循环同时运行**：注入时实际 2 次/秒，恰好等于 RateLimiter 上限，熔断窗口消耗速度翻倍，终端只看到自己那一路的失败。正式演练应保证只有一个负载源。
+
+收尾：恢复 HPA，并确认副本数回到 1–5：
+
+```bash
+kubectl apply -n petclinic -f k8s/hpa.yml
+kubectl get hpa -n petclinic
+# 预期：cpu 1–2%/70%，1–5 副本
+```
+
+状态：HPA 已恢复（`cpu: 2%/70%`，1–5 副本，当前 1 副本）；`petclinic:v17` 应用和 downstream 各 1 副本；熔断器 CLOSED；无 firing 告警。Week 3 完成，下一阶段进入 Week 4。
 
 ## 5. 测试
 
@@ -1443,4 +1514,5 @@ kubectl apply -n petclinic -f k8s/hpa.yml
 20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）。
 21. Prometheus 告警：已完成（见 4.23；4 条规则逐条验证 firing；`Recreate` 修复 TSDB 文件锁死锁）。
 22. 第一个 SLO 与 Error Budget：已完成（见 4.24；1h 可用性/延迟 SLI、burn rate、24h 长期视图）。
-23. OpenTelemetry 分布式链路追踪：已完成（见 4.25；Jaeger v1 + OTel Collector 0.166.0；成功/错误链路分别 3/7 个 Span）；下一步故障演练。
+23. OpenTelemetry 分布式链路追踪：已完成（见 4.25；Jaeger v1 + OTel Collector 0.166.0；成功/错误链路分别 3/7 个 Span）。
+24. 生产故障演练：已完成（见 4.26 和 `docs/week-3-incident.md`；下游宕机 7 分 30 秒，MTTD 41 秒；两条告警均 firing 后自然解除）。
