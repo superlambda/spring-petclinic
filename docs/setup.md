@@ -1,6 +1,6 @@
 # 环境搭建记录
 
-本机 Cloud-native & SRE 学习环境索引。最后更新：2026-12-01。
+本机 Cloud-native & SRE 学习环境索引。最后更新：2026-12-02。
 
 ## 当前环境
 
@@ -11,9 +11,9 @@
 | JDK / Maven | 26.0.1 / 3.9.16（`./mvnw`） |
 | Docker Desktop | 4.99.0，Engine 29.9.3，BuildKit |
 | Kubernetes | Docker Desktop，1 node，v1.36.4，context `docker-desktop` |
-| 命名空间 | `petclinic`（应用，已设为当前 context 默认）；`monitoring`（Prometheus/Grafana） |
-| 镜像 | 当前 `petclinic:v16`；历史 `petclinic:dev`、`v2`–`v15`，`petclinic:v3`（下游 harness），非 root 10001 |
-| 监控栈 | Prometheus v3.16.0、Grafana 13.3.2，`monitoring` 命名空间各 1 副本；UI 通过 `kubectl port-forward` 访问 |
+| 命名空间 | `petclinic`（应用）、`monitoring`（Prometheus/Grafana/Jaeger/Collector）；kubectl 当前 context 未设默认 namespace，manifest 已显式标注 |
+| 镜像 | 当前 `petclinic:v17`（应用和 downstream 共用）；历史 `petclinic:dev`、`v2`–`v16`，非 root 10001 |
+| 监控栈 | Prometheus v3.16.0、Grafana 13.3.2、Jaeger v1 all-in-one、OTel Collector 0.166.0，均各 1 副本；UI 通过 `kubectl port-forward` 访问 |
 
 ## 1. 仓库与 CLI
 
@@ -1317,6 +1317,96 @@ curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-slo
 
 下一步：OpenTelemetry 分布式链路追踪；之后做一次故障演练（检测、定位、恢复、复盘）。
 
+### 4.25 OpenTelemetry 分布式链路追踪（Week 3）
+
+目标：把一次 `/demo/call` 的调用链变成可查询的 Span，能看到每段耗时、服务边界和错误状态；链路为“应用 → OTel Collector → Jaeger”。
+
+```text
+kubectl port-forward
+        │
+        ▼
+petclinic（Micrometer Tracing，OTLP HTTP 4318）
+        │
+        ▼
+otel-collector（monitoring；receivers → batch → otlp_grpc）
+        │ OTLP gRPC 4317
+        ▼
+jaeger-all-in-one（monitoring；内存存储 + UI 16686）
+```
+
+组件与关键决策：
+
+- Jaeger：`jaegertracing/all-in-one:latest` 实际是 v1（entrypoint `/go/bin/all-in-one-linux`），设 `COLLECTOR_OTLP_ENABLED=true` 才监听 4317/4318；内存存储、无 PVC，重启丢 trace，实验够用。manifest 用 digest 固定镜像。
+- 应用依赖：Spring Boot 4.1 用 `spring-boot-starter-opentelemetry`，统一带入 Micrometer Tracing 的 OTLP bridge、OTLP exporter 和 Boot 4 的 tracing 自动配置；不是 Boot 3 时代单独加两个依赖的写法。
+- 采样：`management.tracing.sampling.probability=1.0`，实验要看到所有请求；生产应按流量和目标调低。
+- 服务名：`spring.application.name=petclinic`；downstream Deployment 用 `SPRING_APPLICATION_NAME=petclinic-downstream` 覆盖，Jaeger 里才是两个服务。
+- 端点：`management.opentelemetry.tracing.export.otlp.endpoint=${OTLP_SCHEME:http}://${OTLP_HOST:localhost}:${OTLP_PORT:4318}/v1/traces`。用占位符拼 scheme，仓库里不出现明文 scheme 加双斜杠，绕开 nohttp；集群里只设 `OTLP_HOST`/`OTLP_PORT`。
+- 指标不重复上报：`management.otlp.metrics.export.enabled=false`，metrics 仍走 Prometheus。
+- 客户端传播：`DownstreamClient` 原来用 `RestClient.builder()` 手工创建，不生成客户端 Span，也不会注入 W3C `traceparent`。改为 `.observationRegistry(observationRegistry)` 后，RestClient 才会产生 CLIENT Span 并把上下文传给下游。
+- Collector：`otel/opentelemetry-collector-contrib:0.166.0`；OTLP receiver 同时开 gRPC 4317 和 HTTP 4318，`batch` 攒批，`otlp_grpc/jaeger` 导出到 Jaeger 4317。gRPC endpoint 不带 URL scheme，天然满足 nohttp；0.166.0 里 `otlp` 别名已弃用，要用 `otlp_grpc`。
+
+部署：
+
+```bash
+docker pull docker.m.daocloud.io/jaegertracing/all-in-one:latest
+docker pull docker.m.daocloud.io/otel/opentelemetry-collector-contrib:latest
+
+kubectl apply -f k8s/jaeger.yml
+kubectl apply -f k8s/otel-collector.yml
+
+docker build --pull=false --target production -t petclinic:v17 .
+
+# HPA 拥有 replicas，存在时不要 apply 应用 manifest
+kubectl delete hpa petclinic -n petclinic
+kubectl apply -f k8s/petclinic.yml
+kubectl apply -f k8s/downstream.yml
+kubectl rollout status -n petclinic deploy/petclinic
+kubectl rollout status -n petclinic deploy/petclinic-downstream
+```
+
+namespace 坑：两个应用 manifest 原先没有写 `namespace`，而 kubectl 当前 context 没有默认 namespace（等于 `default`）。直接 `kubectl apply -f` 会在 default 新建一套同名资源，`petclinic` 里的旧 Deployment 不会更新，Pod 因找不到 `demo-db` Secret 卡在 `CreateContainerConfigError`。现在两个 manifest 都显式写了 `namespace: petclinic`。
+
+验证：
+
+```bash
+kubectl port-forward -n petclinic svc/petclinic 8080:80
+kubectl port-forward -n monitoring svc/jaeger 16686:16686
+curl -s 'localhost:8080/demo/call?mode=ok'
+```
+
+Jaeger UI：Service 选 `petclinic`，Operation 选 `http get /demo/call`。成功链路（trace `8ff29bc...`）3 个 Span：
+
+| 服务 | Span | 耗时 |
+|---|---|---|
+| petclinic | `http get /demo/call`（server，根） | 77.2ms |
+| petclinic | `http get`（client，RestClient） | 41.9ms |
+| petclinic-downstream | `http get /demo/downstream`（server） | 7.9ms |
+
+错误链路（`mode=error`，trace `896af11...`）7 个 Span：
+
+| 服务 | Span | 标记 |
+|---|---|---|
+| petclinic | `/demo/call`（根） | `status=200`、无 error |
+| petclinic | `http get`（client）×3 | `error=true`、`otel.status_code=ERROR`、`status=503` |
+| petclinic-downstream | `/demo/downstream`（server）×3 | `status=503`、`exception=none` |
+
+现象与结论：
+
+- **HTTP 200 不等于成功**：fallback 把下游 503 变成 200 降级响应，根 Span 没有任何错误标记；真正的问题在 client Span 的 `error`/`otel.status_code` 上。这和第 4.24 节“降级必须单独计入 SLI”是同一件事在两个工具里的表现。
+- **Retry 会在 trace 里放大**：`mode=error` 触发 3 次重试，于是 1 个根 Span + 3 个 client Span + 3 个下游 server Span，根 Span 耗时约 1.88s（含 500ms/1s 指数退避）。trace 能直接看到重试放大了下游压力。
+- **上下文传播是客户端的事**：只加依赖不够，`RestClient` 必须挂 `ObservationRegistry`；否则下游会另起一条 trace，调用链断成两截。
+- **Collector 解耦应用和后端**：应用只认识 `otel-collector:4318`，以后换 Tempo、加采样/脱敏、改批量参数，都不用重新构建应用；Collector 同时把 HTTP/protobuf 转成 gRPC 发给 Jaeger。
+- **100% 采样会带来探针噪声**：Jaeger 里大量 `/livez`、`/readyz`、`/actuator/prometheus` trace；排障时按 operation 过滤。生产要降低采样率或过滤探针。
+- **内存存储只适合实验**：Jaeger Pod 重启后 trace 全丢；Collector 的队列也在内存里。需要持久化时应换 Tempo/Elasticsearch 等后端。
+
+状态（2026-12-02）：`petclinic:v17` 同时用于应用和 downstream；Jaeger v1 all-in-one 与 OTel Collector 0.166.0 各 1 副本；链路为应用 → Collector → Jaeger。tracing 实验期间移除了 HPA，收尾时恢复：
+
+```bash
+kubectl apply -n petclinic -f k8s/hpa.yml
+```
+
+下一步：模拟一次生产故障，按“检测 → 定位 → 恢复 → 复盘”走一遍。
+
 ## 5. 测试
 
 ```bash
@@ -1352,4 +1442,5 @@ curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-slo
 19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）。
 20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）。
 21. Prometheus 告警：已完成（见 4.23；4 条规则逐条验证 firing；`Recreate` 修复 TSDB 文件锁死锁）。
-22. 第一个 SLO 与 Error Budget：已完成（见 4.24；1h 可用性/延迟 SLI、burn rate、24h 长期视图）；下一步 OpenTelemetry 和故障演练。
+22. 第一个 SLO 与 Error Budget：已完成（见 4.24；1h 可用性/延迟 SLI、burn rate、24h 长期视图）。
+23. OpenTelemetry 分布式链路追踪：已完成（见 4.25；Jaeger v1 + OTel Collector 0.166.0；成功/错误链路分别 3/7 个 Span）；下一步故障演练。

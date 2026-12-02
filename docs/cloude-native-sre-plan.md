@@ -193,7 +193,7 @@
 - [x] 部署 Prometheus 和 Grafana。
 - [x] 建立服务监控 Dashboard。
 - [x] 监控请求量、错误率和响应延迟。
-- [ ] 集成 OpenTelemetry，实现分布式链路追踪。
+- [x] 集成 OpenTelemetry，实现分布式链路追踪。
 - [x] 配置服务异常和高延迟告警。
 - [x] 为应用定义至少一个 SLO。
 - [ ] 模拟一次生产故障，练习故障定位和恢复。
@@ -302,10 +302,10 @@
 - [x] Kubernetes Deployment 和 Service 配置。
 - [x] Health Check 和资源配置。
 - [x] HPA 和自动扩缩容配置。
-- [ ] Prometheus 监控配置。
-- [ ] Grafana Dashboard。
-- [ ] OpenTelemetry 链路追踪集成。
-- [ ] SLI / SLO 定义文档。
+- [x] Prometheus 监控配置。
+- [x] Grafana Dashboard。
+- [x] OpenTelemetry 链路追踪集成。
+- [x] SLI / SLO 定义文档。
 - [ ] 故障模拟与恢复记录。
 - [ ] 系统架构图。
 - [ ] Production Readiness Review 文档。

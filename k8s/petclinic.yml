@@ -3,6 +3,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: petclinic
+  namespace: petclinic
 spec:
   type: NodePort
   ports:
@@ -16,6 +17,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: petclinic
+  namespace: petclinic
   labels:
     app: petclinic
 spec:
@@ -31,7 +33,7 @@ spec:
       terminationGracePeriodSeconds: 40
       containers:
         - name: workload
-          image: petclinic:v13
+          image: petclinic:v17
           imagePullPolicy: IfNotPresent
           env:
             - name: SPRING_PROFILES_ACTIVE
@@ -65,6 +67,12 @@ spec:
               value: petclinic-downstream
             - name: DEMO_DOWNSTREAM_PORT
               value: "80"
+            # OTLP 端点由 application.properties 用 OTLP_SCHEME/HOST/PORT 拼出，
+            # 避免仓库里出现明文 URL 字面量。
+            - name: OTLP_HOST
+              value: otel-collector.monitoring.svc.cluster.local
+            - name: OTLP_PORT
+              value: "4318"
             # slow-call 实验：允许 2s 的成功响应，见 docs/setup.md 4.13
             - name: DEMO_DOWNSTREAM_READ_TIMEOUT_MS
               value: "3000"

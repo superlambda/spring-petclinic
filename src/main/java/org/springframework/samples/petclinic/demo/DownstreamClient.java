@@ -31,6 +31,7 @@ import io.github.resilience4j.circuitbreaker.annotation.CircuitBreaker;
 import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
 import io.github.resilience4j.retry.annotation.Retry;
 import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.observation.ObservationRegistry;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -74,7 +75,8 @@ public class DownstreamClient {
 	private final Map<String, CachedResponse> lastKnownGood = new ConcurrentHashMap<>();
 
 	public DownstreamClient(CircuitBreakerRegistry circuitBreakerRegistry, MeterRegistry meterRegistry,
-			@Value("${demo.downstream.host:localhost}") String host, @Value("${demo.downstream.port:8081}") int port,
+			ObservationRegistry observationRegistry, @Value("${demo.downstream.host:localhost}") String host,
+			@Value("${demo.downstream.port:8081}") int port,
 			@Value("${demo.downstream.connect-timeout-ms:500}") long connectTimeoutMs,
 			@Value("${demo.downstream.read-timeout-ms:1000}") long readTimeoutMs,
 			@Value("${demo.degradation.max-stale-ms:300000}") long maxStaleMs) {
@@ -86,7 +88,12 @@ public class DownstreamClient {
 		HttpClient httpClient = HttpClient.newBuilder().connectTimeout(Duration.ofMillis(connectTimeoutMs)).build();
 		JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(httpClient);
 		requestFactory.setReadTimeout(Duration.ofMillis(readTimeoutMs));
-		this.restClient = RestClient.builder().requestFactory(requestFactory).build();
+		// 挂上 ObservationRegistry，RestClient 才会生成 CLIENT span 并注入
+		// W3C traceparent，下游才能把 span 接到同一条 trace 上。
+		this.restClient = RestClient.builder()
+			.requestFactory(requestFactory)
+			.observationRegistry(observationRegistry)
+			.build();
 	}
 
 	@Retry(name = "downstream", fallbackMethod = "fallback")

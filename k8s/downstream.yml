@@ -3,6 +3,7 @@ apiVersion: v1
 kind: Service
 metadata:
   name: petclinic-downstream
+  namespace: petclinic
   labels:
     app: petclinic-downstream
 spec:
@@ -17,6 +18,7 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: petclinic-downstream
+  namespace: petclinic
   labels:
     app: petclinic-downstream
 spec:
@@ -32,11 +34,17 @@ spec:
       terminationGracePeriodSeconds: 40
       containers:
         - name: workload
-          image: petclinic:v3
+          image: petclinic:v17
           imagePullPolicy: IfNotPresent
           env:
             - name: SPRING_PROFILES_ACTIVE
               value: postgres
+            - name: SPRING_APPLICATION_NAME
+              value: petclinic-downstream
+            - name: OTLP_HOST
+              value: otel-collector.monitoring.svc.cluster.local
+            - name: OTLP_PORT
+              value: "4318"
             - name: SERVER_SHUTDOWN
               value: graceful
             - name: SPRING_LIFECYCLE_TIMEOUT_PER_SHUTDOWN_PHASE
