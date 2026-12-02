@@ -8,6 +8,37 @@ data:
     groups:
       - name: petclinic-alerts
         rules:
+          # ---- SLI recording rules（供 SLO / Error Budget 面板复用）----
+          # 业务请求口径与 Dashboard/告警一致：排除 actuator 和探针。
+          - record: sli:requests:rate5m
+            expr: |
+              sum(rate(http_server_requests_seconds_count{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m]))
+
+          # 错误 = 5xx + 降级。降级是 HTTP 200，必须单独加回来；
+          # or vector(0) 保证没有某一类错误时仍有 0 样本，而不是整条规则消失。
+          - record: sli:errors:rate5m
+            expr: |
+              (sum(rate(http_server_requests_seconds_count{application="petclinic",status=~"5..",uri!~"/actuator/.*|/livez|/readyz"}[5m])) or vector(0))
+              +
+              (sum(rate(petclinic_downstream_degraded_total{application="petclinic"}[5m])) or vector(0))
+
+          # 可用性 SLI：非 5xx 且非降级的请求比例。无流量时不产出样本，避免 0/0。
+          - record: slo:availability:ratio5m
+            expr: |
+              (1 - (sli:errors:rate5m / sli:requests:rate5m))
+              and (sli:requests:rate5m > 0)
+
+          # 延迟 SLI：300ms 内完成的请求比例。le="0.3" 是 SLO 桶里的精确边界。
+          # 注意：降级响应通常很快，会拉高延迟 SLI；读 SLO 时要和可用性一起看。
+          - record: slo:latency:ratio5m
+            expr: |
+              (
+                sum(rate(http_server_requests_seconds_bucket{application="petclinic",uri!~"/actuator/.*|/livez|/readyz",le="0.3"}[5m]))
+                /
+                sum(rate(http_server_requests_seconds_count{application="petclinic",uri!~"/actuator/.*|/livez|/readyz"}[5m]))
+              )
+              and (sli:requests:rate5m > 0)
+
           # 5xx 比例：错误预算视角的“硬错误”。降级响应是 HTTP 200，不会触发这条。
           - alert: PetClinicHigh5xxRatio
             expr: |

@@ -1,0 +1,711 @@
+{
+  "annotations": {
+    "list": []
+  },
+  "description": "First SLO dashboard for PetClinic: request-based availability (99.9%) and latency (99% within 300ms). The primary experiment window is 1h; 24h is the long view and includes earlier fault-injection traffic.",
+  "editable": true,
+  "fiscalYearStartMonth": 0,
+  "graphTooltip": 1,
+  "id": null,
+  "links": [],
+  "panels": [
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Request-based availability over a rolling 1h: non-5xx and non-degraded requests divided by all business requests. Target: 99.9%.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 2,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.999
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 0,
+        "y": 0
+      },
+      "id": 1,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "1 - (((sum(increase(http_server_requests_seconds_count{application=\"petclinic\",status=~\"5..\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])) or vector(0)) + (sum(increase(petclinic_downstream_degraded_total{application=\"petclinic\"}[1h])) or vector(0))) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])))",
+          "instant": true,
+          "legendFormat": "availability 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Availability SLI (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Proportion of business requests completed within 300ms over a rolling 1h. Target: 99%.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 2,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "green",
+                "value": 0.99
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 4,
+        "y": 0
+      },
+      "id": 2,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(http_server_requests_seconds_bucket{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\",le=\"0.3\"}[1h])) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h]))",
+          "instant": true,
+          "legendFormat": "latency 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Latency SLI (1h, <=300ms)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Remaining availability error budget over 1h. 1 = full budget, 0 = exhausted (clamped). The 99.9% SLO allows 0.1% failures.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 2,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.2
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 8,
+        "y": 0
+      },
+      "id": 3,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "clamp_min(1 - ((((sum(increase(http_server_requests_seconds_count{application=\"petclinic\",status=~\"5..\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])) or vector(0)) + (sum(increase(petclinic_downstream_degraded_total{application=\"petclinic\"}[1h])) or vector(0))) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h]))) / 0.001), 0)",
+          "instant": true,
+          "legendFormat": "budget left 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Availability budget left (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Remaining latency error budget over 1h. 1 = full budget, 0 = exhausted (clamped). The 99% SLO allows 1% of requests above 300ms.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 2,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "red",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 0.2
+              },
+              {
+                "color": "green",
+                "value": 0.5
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 12,
+        "y": 0
+      },
+      "id": 4,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "clamp_min(1 - ((1 - (sum(increase(http_server_requests_seconds_bucket{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\",le=\"0.3\"}[1h])) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])))) / 0.01), 0)",
+          "instant": true,
+          "legendFormat": "budget left 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Latency budget left (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Observed error ratio divided by the 0.1% availability budget over 1h. 1 = spending exactly as allowed; >1 = burning faster than the SLO permits.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 16,
+        "y": 0
+      },
+      "id": 5,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "(((sum(increase(http_server_requests_seconds_count{application=\"petclinic\",status=~\"5..\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])) or vector(0)) + (sum(increase(petclinic_downstream_degraded_total{application=\"petclinic\"}[1h])) or vector(0))) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h]))) / 0.001",
+          "instant": true,
+          "legendFormat": "burn rate 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Availability burn rate (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "Fraction of requests above 300ms divided by the 1% latency budget over 1h. 1 = spending exactly as allowed; >1 = burning faster than the SLO permits.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "thresholds"
+          },
+          "decimals": 1,
+          "mappings": [],
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "yellow",
+                "value": 1
+              },
+              {
+                "color": "red",
+                "value": 2
+              }
+            ]
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 6,
+        "w": 4,
+        "x": 20,
+        "y": 0
+      },
+      "id": 6,
+      "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "(1 - (sum(increase(http_server_requests_seconds_bucket{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\",le=\"0.3\"}[1h])) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])))) / 0.01",
+          "instant": true,
+          "legendFormat": "burn rate 1h",
+          "range": false,
+          "refId": "A"
+        }
+      ],
+      "title": "Latency burn rate (1h)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "5m recorded SLI plus rolling 1h/24h ratios. The 24h view includes earlier fault-injection traffic. Target line: 99.9%.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.999
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "id": 7,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "slo:availability:ratio5m",
+          "legendFormat": "5m",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "1 - (((sum(increase(http_server_requests_seconds_count{application=\"petclinic\",status=~\"5..\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])) or vector(0)) + (sum(increase(petclinic_downstream_degraded_total{application=\"petclinic\"}[1h])) or vector(0))) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h])))",
+          "legendFormat": "1h",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "1 - (((sum(increase(http_server_requests_seconds_count{application=\"petclinic\",status=~\"5..\",uri!~\"/actuator/.*|/livez|/readyz\"}[24h])) or vector(0)) + (sum(increase(petclinic_downstream_degraded_total{application=\"petclinic\"}[24h])) or vector(0))) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[24h])))",
+          "legendFormat": "24h",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Availability SLI trend",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "description": "5m recorded SLI plus rolling 1h/24h ratios for requests completed within 300ms. Target line: 99%.",
+      "fieldConfig": {
+        "defaults": {
+          "color": {
+            "mode": "palette-classic"
+          },
+          "custom": {
+            "axisCenteredZero": false,
+            "axisColorMode": "text",
+            "axisLabel": "",
+            "axisPlacement": "auto",
+            "barAlignment": 0,
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "gradientMode": "none",
+            "hideFrom": {
+              "legend": false,
+              "tooltip": false,
+              "viz": false
+            },
+            "lineInterpolation": "linear",
+            "lineWidth": 1,
+            "pointSize": 5,
+            "scaleDistribution": {
+              "type": "linear"
+            },
+            "showPoints": "never",
+            "spanNulls": false,
+            "stacking": {
+              "group": "A",
+              "mode": "none"
+            },
+            "thresholdsStyle": {
+              "mode": "dashed"
+            }
+          },
+          "mappings": [],
+          "max": 1,
+          "min": 0,
+          "thresholds": {
+            "mode": "absolute",
+            "steps": [
+              {
+                "color": "green",
+                "value": null
+              },
+              {
+                "color": "red",
+                "value": 0.99
+              }
+            ]
+          },
+          "unit": "percentunit"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "id": 8,
+      "options": {
+        "legend": {
+          "calcs": [],
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "slo:latency:ratio5m",
+          "legendFormat": "5m",
+          "range": true,
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(http_server_requests_seconds_bucket{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\",le=\"0.3\"}[1h])) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[1h]))",
+          "legendFormat": "1h",
+          "range": true,
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "editorMode": "code",
+          "expr": "sum(increase(http_server_requests_seconds_bucket{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\",le=\"0.3\"}[24h])) / sum(increase(http_server_requests_seconds_count{application=\"petclinic\",uri!~\"/actuator/.*|/livez|/readyz\"}[24h]))",
+          "legendFormat": "24h",
+          "range": true,
+          "refId": "C"
+        }
+      ],
+      "title": "Latency SLI trend",
+      "type": "timeseries"
+    }
+  ],
+  "refresh": "30s",
+  "schemaVersion": 39,
+  "tags": [
+    "petclinic",
+    "sre",
+    "slo"
+  ],
+  "templating": {
+    "list": [
+      {
+        "current": {
+          "selected": true,
+          "text": "Prometheus",
+          "value": "PBFA97CFB590B2093"
+        },
+        "hide": 0,
+        "includeAll": false,
+        "label": "Datasource",
+        "multi": false,
+        "name": "datasource",
+        "options": [],
+        "query": "prometheus",
+        "refresh": 1,
+        "regex": "",
+        "skipUrlSync": false,
+        "type": "datasource"
+      }
+    ]
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timepicker": {},
+  "timezone": "browser",
+  "title": "PetClinic SLO",
+  "uid": "petclinic-slo",
+  "version": 1
+}

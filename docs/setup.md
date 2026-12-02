@@ -1242,7 +1242,80 @@ for g in json.load(sys.stdin)['data']['groups']:
 
 状态（2026-12-01）：主应用 `petclinic:v16`（revision 23，Pod `petclinic-6bb4b6f488-g6b76`）1 副本；Prometheus v3.16.0（Pod `prometheus-558b666975-jmr6r`，`strategy: Recreate`）1 副本，4 条告警已加载并逐条验证 firing；Grafana 13.3.2 1 副本；HPA `cpu: 1–2%/70%`，1–5 副本。
 
-下一步：定义第一个 SLO（可用性 = 非降级成功请求比例，延迟 p99 < 300ms）、计算 Error Budget，并写 recording rules 和 Grafana 面板。
+下一步：定义第一个 SLO（见 4.24）。
+
+### 4.24 第一个 SLO 与 Error Budget（Week 3）
+
+目标：把 SLI（测量）提升为 SLO（目标），用 Error Budget 和 Burn Rate 回答两个问题——“还能错多少”“错得有多快”。
+
+SLO 定义（2026-12-02）：
+
+| SLO | SLI | 目标 | 错误预算 | 窗口 |
+|---|---|---|---|---|
+| 可用性 | 非 5xx 且非降级的请求 / 全部业务请求 | 99.9% | 0.1% | 1h（主）、24h（长期） |
+| 延迟 | 300ms 内完成的请求 / 全部业务请求 | 99% | 1% | 1h（主）、24h（长期） |
+
+窗口选择：
+
+- 生产环境常用 28 天滚动窗口，但 Prometheus 只保留 2 天；实验室主窗口用 1h，反馈快、基线干净，24h 作为长期视图。
+- 请求型 SLI 在低流量下预算很小：60 次请求的 0.1% 只有 0.06 个请求，一个错误就能耗尽。目标、窗口和流量规模必须匹配。
+
+实现：
+
+- `k8s/prometheus-rules.yml` 新增 4 条 recording rules，和告警规则同组、排在告警之前（Prometheus 组内按顺序求值，后面的规则可以用前面的结果）：
+  - `sli:requests:rate5m`：业务请求速率（排除 actuator/探针）。
+  - `sli:errors:rate5m`：5xx 速率 + 降级速率；降级是 HTTP 200，必须单独加回；`or vector(0)` 保证没有某一类错误时仍有 0 样本。
+  - `slo:availability:ratio5m`：`1 - errors/requests`；无流量时不产出样本，避免 0/0。
+  - `slo:latency:ratio5m`：`bucket{le="0.3"}/count`，即 300ms 内完成的比例。
+- `k8s/grafana-slo-dashboard.json`：Dashboard UID `petclinic-slo`，8 个面板。
+  - 6 个 1h stat：可用性 SLI、延迟 SLI、两个预算剩余、两个 burn rate。
+  - 2 个趋势图：5m/1h/24h 的可用性与延迟 SLI。
+- Dashboard ConfigMap 同时包含 RED 和 SLO 两个 JSON；Grafana provider `updateIntervalSeconds: 30`，文件同步后自动重扫，无需重启。
+
+部署：
+
+```bash
+kubectl create configmap grafana-dashboard-petclinic -n monitoring \
+  --from-file=petclinic-red.json=k8s/grafana-dashboard.json \
+  --from-file=petclinic-slo.json=k8s/grafana-slo-dashboard.json \
+  --dry-run=client -o yaml | kubectl apply -f -
+
+kubectl exec -n monitoring deploy/grafana -- ls /var/lib/grafana/dashboards
+curl -sS -u admin:admin 'localhost:3000/api/search?query=PetClinic'
+curl -sS -u admin:admin localhost:3000/api/dashboards/uid/petclinic-slo
+```
+
+公式：
+
+- 可用性 SLI = `1 - (5xx + 降级) / 全部请求`
+- 延迟 SLI = `≤300ms 请求 / 全部请求`
+- burn rate = `实际错误比例 / (1 - SLO)`
+- 预算剩余 = `clamp_min(1 - burn rate, 0)`；超支时面板显示 0，burn rate 保留超支倍数。
+
+实验（2026-12-02，1h 窗口）：
+
+| 指标 | 1h 实测 | 24h 实测 | 说明 |
+|---|---|---|---|
+| 可用性 SLI | 80% | 51.3% | 30 个 500 被大量成功请求稀释 |
+| 延迟 SLI | 80% | 67.3% | 30 个 400ms 慢请求 + 重试 |
+| 可用性 burn rate | 200x | 487x | 20% / 0.1% |
+| 延迟 burn rate | 20x | 32.7x | 20% / 1% |
+| 预算剩余 | 0% | — | 已超支，面板钳制为 0 |
+
+前一日（2026-12-01）同一 24h 窗口为 42.9% / 63.5%，burn rate 571x / 36.5x；滚动窗口滑动 + 今日成功流量进入，数字会持续变化，这是请求型 SLI 的正常行为。
+
+现象与结论：
+
+- **同一份数据，窗口不同，回答的问题不同**：RED 的 5xx 面板用 5m 窗口，13:46 已回到 0%；SLO 的 1h 窗口仍显示 80%。5m 适合排障，1h 是 SLO 周期，24h 是长期趋势。
+- **burn rate 是无量纲的“预算消耗速度”**：1 = 按预算速度消耗，200 = 200 倍速度。同样 80% 的 SLI，可用性 burn 200x、延迟只有 20x，因为两个 SLO 的预算不同（0.1% vs 1%）；burn rate 把“离目标多远”和“目标多严”合成了一个数。
+- **请求型 SLI 会被成功流量稀释**：补成功请求能让比率“变好”，即使故障没修复；延迟 SLI 还包含错误响应（通常很快），会高估延迟健康度。这是后续要改进 SLI 定义的地方。
+- **预算耗尽不等于服务不可用**：0% 表示“不能再按当前速度消耗”，具体动作（冻结发布、降级、复盘）属于 Error Budget 策略，需要团队约定。
+- **测试流量也计入 SLO**：24h 窗口里前一天告警实验的错误仍然可见；故障注入与真实用户流量在 SLI 里没有区别，实验中要意识到这一点。
+- 目前只有静态阈值告警，还没有 burn-rate 告警；Google SRE Workbook 的多窗口多燃烧率（如 1h 14.4x + 5m 14.4x）是下一步可选项。
+
+状态（2026-12-02）：主应用 `petclinic:v16`（revision 23）1 副本；Prometheus 4 条 recording + 4 条 alerting；Grafana 已加载 `PetClinic RED`（6 面板）和 `PetClinic SLO`（8 面板）；HPA `cpu: 1–2%/70%`，1–5 副本。
+
+下一步：OpenTelemetry 分布式链路追踪；之后做一次故障演练（检测、定位、恢复、复盘）。
 
 ## 5. 测试
 
@@ -1278,4 +1351,5 @@ for g in json.load(sys.stdin)['data']['groups']:
 18. Prometheus Metrics 端点：已完成（见 4.20；`petclinic:v14`，`/actuator/prometheus` 返回 200）。
 19. Prometheus + Grafana：已完成（见 4.21；Prometheus 抓到 1 个 `up` target，Grafana 数据源健康检查 `status=OK`）。
 20. RED Dashboard：已完成（见 4.22；Grafana 加载 `PetClinic RED`，6 个面板）。
-21. Prometheus 告警：已完成（见 4.23；4 条规则逐条验证 firing；`Recreate` 修复 TSDB 文件锁死锁）；下一步 SLO。
+21. Prometheus 告警：已完成（见 4.23；4 条规则逐条验证 firing；`Recreate` 修复 TSDB 文件锁死锁）。
+22. 第一个 SLO 与 Error Budget：已完成（见 4.24；1h 可用性/延迟 SLI、burn rate、24h 长期视图）；下一步 OpenTelemetry 和故障演练。
