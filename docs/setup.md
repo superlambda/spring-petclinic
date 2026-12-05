@@ -1,6 +1,6 @@
 # 环境搭建记录
 
-本机 Cloud-native & SRE 学习环境索引。最后更新：2026-12-02。
+本机 Cloud-native & SRE 学习环境索引。最后更新：2026-12-05。
 
 ## 当前环境
 
@@ -1478,6 +1478,138 @@ kubectl get hpa -n petclinic
 
 状态：HPA 已恢复（`cpu: 2%/70%`，1–5 副本，当前 1 副本）；`petclinic:v17` 应用和 downstream 各 1 副本；熔断器 CLOSED；无 firing 告警。Week 3 完成，下一阶段进入 Week 4。
 
+### 4.27 架构图与单点故障分析（Week 4）
+
+目标：从现有 manifest 和运行状态还原完整运行时拓扑，识别单点故障（SPOF），给出检测、恢复、RTO/RPO 初估，并区分实验环境可接受项与生产前必须修项。详细分析见 [`docs/week-4-architecture.md`](week-4-architecture.md) 第 1–3 章；本小节只记录基线、结论和证据入口。
+
+基线（2026-12-03，只读确认）：
+
+- Git `cloude-native-sre-v3`，HEAD `87dbe6a`，工作区干净。
+- 应用 / downstream `petclinic:v17` 各 1 副本；`demo-db` Postgres 18.4 1 副本；HPA `cpu: 1%/70%`，1–5 副本。
+- Prometheus v3.16.0、Grafana 13.3.2、Jaeger v1、OTel Collector 0.166.0 各 1 副本；8080/9090/3000/16686 均在监听。
+- 无 firing 告警；熔断 `closed`；`/demo/call` 速率 0。
+- Prometheus 当前 Pod 有 6 次重启（2026-12-01 15:54–15:57，`Error` exit 1），与 4.23 的 TSDB 文件锁 / `Recreate` 切换吻合；当前已稳定 2d5h。
+
+三个关键发现：
+
+1. **DB 是最大单点，且故障可能“全绿”**：`demo-db` 无 PVC，`PGDATA` 在容器可写层；Pod 重建/滚动更新即空库；readiness 只探 TCP，空库也会 Ready；应用的 `db` health 默认只验证连接，`/readyz` 可能仍 UP，但业务查询 500。当前 11 条 owner 数据无备份。
+2. **监控只看得见“坏响应”，看不见“没响应”**：Prometheus 只抓 `ready=true` 且 `app=petclinic` 的 Pod；app/downstream 因 DB 故障 NotReady 时 target 消失，`up` 序列 absent 而不是 0；现有 4 条告警都依赖 target 样本（3 条 rate + 1 条状态），整站挂掉时可能一条都不响。
+3. **DB 故障会升级为整站故障**：app 和 downstream 的 readiness 都包含 `db`；DB 不可用时两个 Service 同时无 endpoint，应用页面和 `/demo/call` 一起不可用。
+
+架构图（Mermaid，详见 `docs/week-4-architecture.md` 2.1）：`port-forward → Service → Pod`；应用与 downstream 同步调用，二者共用 `demo-db`；Prometheus 只抓应用；应用/downstream → Collector → Jaeger；所有组件在同一个单节点上。
+
+SPOF 清单共 12 项，按平台 / 数据面 / 可观测性 / 访问分组。优先级最高的 5 项：
+
+| 级别 | 组件 | 结论 |
+|---|---|---|
+| S1 | 节点 `desktop-control-plane` | 单节点 = 全栈同一故障域；Prometheus 同机，无法自报警 |
+| S1 | Postgres `demo-db` | 无 PVC/备份/resources；Pod 重建即空库；两个 Service 同时失去 endpoint |
+| S1 | 应用 `petclinic` | 1 副本 + HPA min1 + 无 PDB；重启/驱逐窗口无副本 |
+| S1（检测） | 告警链 + 抓取盲区 | 无 Alertmanager/外部探针；target 消失时告警不响 |
+| S2 | Prometheus | 1 副本 + RWO local-path + `Recreate`；指标/告警/SLO 停 |
+
+关键结论：
+
+- 实验可接受：单节点、NodePort 宿主不可达、port-forward、Jaeger 内存、单副本监控、HPA 仅 CPU、进程内熔断/缓存、无 PDB/NetworkPolicy。
+- 生产前必须修：DB 持久化 + 备份 + resources + 独立 schema 迁移；外部合成探针 + `absent_over_time(up)` + Alertmanager；app/downstream ≥2 副本 + PDB；监控抓取范围；安全与发布治理。
+- 配置漂移：`k8s/db.yml` 和 `k8s/hpa.yml` 没有写 `namespace`，必须用 `-n petclinic` 应用；否则会在 `default` 建同名资源，应用仍连旧的 `petclinic/demo-db`。
+
+证据命令（只读）：
+
+```bash
+kubectl get pods -n petclinic -o wide
+kubectl get hpa -n petclinic
+kubectl get pdb,networkpolicy -n petclinic
+kubectl exec -n petclinic deploy/demo-db -- psql -U user -d petclinic -tAc 'select count(*) from owners;'
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=ALERTS{alertstate="firing"}'
+```
+
+完整命令与输出见 `docs/week-4-architecture.md` 附录 A；单节点无法验证的项见附录 B。
+
+状态（2026-12-03）：Week 4 第一步完成；架构图和 SPOF 分析已落盘。HPA `cpu: 1%/70%`（1–5 副本，当前 1）；无 firing 告警；熔断 CLOSED。下一步 4.28 故障场景与恢复策略。
+
+### 4.28 故障场景与恢复策略（Week 4）
+
+目标：把 4.27 的 SPOF 清单转成可执行场景，每个场景回答“怎么注入、看什么信号、先做什么、恢复到什么程度、丢多少数据”。详细矩阵见 [`docs/week-4-architecture.md`](week-4-architecture.md) 第 4 章。
+
+产出：
+
+- 10 个场景：计划内 8 个（Pod 崩溃、节点不可用、流量突增、DB 慢、Kafka 不可用、下游故障、发布 Bug、可用性下降）+ 4.27 新增 2 个（DB 空库/故障、监控 target 消失）。
+- 每行记录：注入方式、预期检测信号、恢复动作、RTO/RPO、单节点可验证性、已有证据/缺口。
+- 恢复策略统一为“检测 → 分诊 → 止血 → 恢复 → 验证 → 复盘”；优先可逆动作，数据恢复最后做。
+- 演练优先级：先做安全、可逆、能验证检测盲区的场景；DB 空库推迟到有备份/PVC；节点故障只做架构推演。
+
+第一场推荐演练：应用缩 0，验证“整站挂掉但现有告警不响”。
+
+```bash
+# 记录基线
+date
+kubectl get hpa -n petclinic
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=up{job="petclinic"}'
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=ALERTS{alertstate="firing"}'
+
+# 注入：删除 HPA，应用缩 0
+kubectl delete hpa petclinic -n petclinic
+kubectl scale deploy/petclinic -n petclinic --replicas=0
+
+# 观察 5–6 分钟（等 Prometheus staleness）
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=up{job="petclinic"}'
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=ALERTS{alertstate="firing"}'
+curl -s --get localhost:9090/api/v1/query --data-urlencode 'query=absent_over_time(up{job="petclinic"}[2m])'
+
+# 恢复
+kubectl scale deploy/petclinic -n petclinic --replicas=1
+kubectl apply -n petclinic -f k8s/hpa.yml
+kubectl rollout status -n petclinic deploy/petclinic
+```
+
+预期：`up` 从 1 变 absent；`ALERTS` 为空；`absent_over_time(up[2m])` 返回 1，证明补丁表达式有效；恢复后 `up=1`、readiness 恢复。该演练尚未执行。
+
+状态（2026-12-05）：4.28 场景矩阵完成；第一场“应用缩 0”演练已执行（见 4.28.1）。HPA `cpu: 4%/70%`（1–5 副本，当前 1，记录时）；`up=1`；无 firing 告警；熔断 CLOSED。下一步 4.29 资源与扩缩容检查。
+
+### 4.28.1 演练：应用缩 0 与告警静默（Week 4）
+
+目标：验证“整站不可用但现有告警不响”的检测盲区，并验证 `absent_over_time(up)` 补丁表达式。
+
+环境：`petclinic:v17`；演练前应用 1 副本、HPA `cpu: 1%/70%`；downstream、demo-db 不动。
+
+注入（2026-12-05，CST）：
+
+```bash
+date '+%F %T'
+kubectl delete hpa petclinic -n petclinic
+kubectl scale deploy/petclinic -n petclinic --replicas=0
+```
+
+时间线：
+
+| 时间（CST） | 事件 | 证据 |
+|---|---|---|
+| ~21:48:17 | 应用缩 0；旧 Pod `psvf4` 最后一个 `up=1` 样本 | Prometheus `query_range` |
+| 21:52:22 | `up` 为空；`ALERTS` 为空；`absent_over_time(up[2m])=1` | 查询结果 |
+| 21:52:51 | 复测：同上 | 查询结果 |
+| ~21:55:15 | 恢复：`kubectl scale ... --replicas=1`；重建 HPA | 由 Pod age 反推 |
+| 21:55:47 | 新 Pod `wdsr9` 首个 `up=1` 样本 | Prometheus |
+| 21:57 左右 | `up=1`；`/owners` 返回 200 | 用户输出 |
+
+指标：
+
+| 指标 | 值 | 说明 |
+|---|---|---|
+| 现有告警检测 | 0 条 firing | 整站挂掉，4 条告警全静默 |
+| `absent_over_time(up[2m])` | 1（21:52:22） | 补丁表达式有效；按最后样本推算，~21:50:17 满足 |
+| 停机窗口（到首个 `up=1`） | 约 7 分 30 秒 | 21:48:17 → 21:55:47 |
+| 恢复判据 | `up=1`；`/owners` 200 | 用户路径恢复 |
+
+关键结论：
+
+- **确认检测盲区**：应用 target 消失后 `up` 为空、`ALERTS` 为空；现有 4 条告警一条都没响。`ALERTS` 只显示已配置的 alerting rule，`absent_over_time` 只是查询，不会自动变成告警。
+- **补丁表达式有效**：`absent_over_time(up{job="petclinic"}[2m])` 返回 1；把它写成告警，MTTD 约 2 分钟。
+- **恢复路径可行**：扩回 1 副本 + 重建 HPA；新 Pod `wdsr9` 首个 `up=1` 在 21:55:47；`/owners` 200。
+- **记录改进**：注入前 `date` 输出没有保存，时间线由 Prometheus 的最后一个/第一个样本反推；下次演练把 `date` 直接贴进记录。
+
+状态（2026-12-05）：演练完成；应用 `petclinic:v17` 1 副本（Pod `wdsr9`），HPA `cpu: 4%/70%`（1–5，当前 1），`up=1`，`/owners` 200。下一步 4.29 资源与扩缩容检查；4.30 把 `absent_over_time`、外部探针和 Alertmanager 写进监控与告警要求。
+
 ## 5. 测试
 
 ```bash
@@ -1516,3 +1648,6 @@ kubectl get hpa -n petclinic
 22. 第一个 SLO 与 Error Budget：已完成（见 4.24；1h 可用性/延迟 SLI、burn rate、24h 长期视图）。
 23. OpenTelemetry 分布式链路追踪：已完成（见 4.25；Jaeger v1 + OTel Collector 0.166.0；成功/错误链路分别 3/7 个 Span）。
 24. 生产故障演练：已完成（见 4.26 和 `docs/week-3-incident.md`；下游宕机 7 分 30 秒，MTTD 41 秒；两条告警均 firing 后自然解除）。
+25. Week 4 架构图与 SPOF 分析：已完成（见 4.27 和 `docs/week-4-architecture.md`；12 项 SPOF、3 个关键检测发现）。
+26. Week 4 故障场景与恢复策略：已完成（见 4.28 和 `docs/week-4-architecture.md` 第 4 章；10 个场景矩阵）。
+27. Week 4 演练 1：应用缩 0 与告警静默：已完成（见 4.28.1；现有告警 0 firing，`absent_over_time` 2 分钟触发；停机窗口约 7 分 30 秒）。

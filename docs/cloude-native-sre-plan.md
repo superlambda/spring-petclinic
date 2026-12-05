@@ -258,14 +258,16 @@
 
 #### 2. 动手实践
 
-- [ ] 绘制完整的应用架构图。
-- [ ] 识别架构中的潜在单点故障（SPOF）。
-- [ ] 定义故障场景和恢复策略。
+- [x] 绘制完整的应用架构图。
+- [x] 识别架构中的潜在单点故障（SPOF）。
+- [x] 定义故障场景和恢复策略。
 - [ ] 检查资源分配和自动扩缩容策略。
 - [ ] 制定监控和告警要求。
 - [ ] 编写部署和回滚方案。
 - [ ] 完成一次 Production Readiness Review。
 - [ ] 为重要架构决策编写 ADR（Architecture Decision Record）。
+
+架构图、SPOF 与故障场景见 [Week 4 架构与可靠性](week-4-architecture.md)（4.27–4.28）。
 
 #### 3. 重点故障场景
 
@@ -306,8 +308,8 @@
 - [x] Grafana Dashboard。
 - [x] OpenTelemetry 链路追踪集成。
 - [x] SLI / SLO 定义文档。
-- [ ] 故障模拟与恢复记录。
-- [ ] 系统架构图。
+- [x] 故障模拟与恢复记录。
+- [x] 系统架构图。
 - [ ] Production Readiness Review 文档。
 
 ## 四、推荐学习资料
