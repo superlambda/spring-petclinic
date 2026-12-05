@@ -1608,7 +1608,60 @@ kubectl scale deploy/petclinic -n petclinic --replicas=0
 - **恢复路径可行**：扩回 1 副本 + 重建 HPA；新 Pod `wdsr9` 首个 `up=1` 在 21:55:47；`/owners` 200。
 - **记录改进**：注入前 `date` 输出没有保存，时间线由 Prometheus 的最后一个/第一个样本反推；下次演练把 `date` 直接贴进记录。
 
-状态（2026-12-05）：演练完成；应用 `petclinic:v17` 1 副本（Pod `wdsr9`），HPA `cpu: 4%/70%`（1–5，当前 1），`up=1`，`/owners` 200。下一步 4.29 资源与扩缩容检查；4.30 把 `absent_over_time`、外部探针和 Alertmanager 写进监控与告警要求。
+状态（2026-12-05）：演练完成；应用 `petclinic:v17` 1 副本（Pod `wdsr9`），HPA `cpu: 4%/70%`（1–5，当前 1），`up=1`，`/owners` 200。下一步 4.28.2 补齐 target 消失告警；之后 4.29 资源与扩缩容检查，4.30 补齐外部探针和 Alertmanager。
+
+### 4.28.2 演练：补齐 target 消失告警（Week 4）
+
+目标：把 4.28.1 的“整站挂掉但告警不响”补成一条真实告警，验证从“发现盲区”到“补丁生效”的闭环。
+
+实现：`k8s/prometheus-rules.yml` 新增 `PetClinicTargetDown`：
+
+```yaml
+- alert: PetClinicTargetDown
+  expr: absent_over_time(up{job="petclinic"}[2m]) == 1
+  labels:
+    severity: critical
+```
+
+应用与加载：
+
+```bash
+kubectl apply -f k8s/prometheus-rules.yml
+kubectl exec -n monitoring deploy/prometheus -- \
+  grep -c PetClinicTargetDown /etc/prometheus/rules/petclinic-rules.yml
+curl -s -o /dev/null -w '%{http_code}\n' -X POST localhost:9090/-/reload
+```
+
+结果：`grep -c` 返回 1；reload 返回 200；规则加载为 `inactive / ok`。刚 reload 时查到 `unknown / unknown` 是正常的，规则组还没跑第一次求值；等 15 秒再查即可。
+
+复测时间线（2026-12-05，CST）：
+
+| 时间 | 事件 | 证据 |
+|---|---|---|
+| 22:15:22 | 旧 Pod `wdsr9` 最后一个 `up=1` 样本；应用缩 0 | Prometheus `query_range` |
+| 22:17:37 | `PetClinicTargetDown` 首个 firing 样本 | Prometheus `query_range` |
+| 22:18:13 | 用户第一次观察到 firing | `ALERTS` 查询 |
+| 22:18:56 | 恢复：scale 1 + 重建 HPA | 用户 `date` |
+| 22:19:37 | 新 Pod `xfrp8` 首个 `up=1`；告警最后一个 firing 样本 | Prometheus |
+| 22:20:07 | `up=1`；告警查询为空（已解除） | 用户输出 |
+
+指标：
+
+| 指标 | 值 | 说明 |
+|---|---|---|
+| MTTD（新告警） | 2 分 15 秒 | 22:15:22 → 22:17:37；补丁前是“永不触发” |
+| 停机窗口 | 4 分 15 秒 | 22:15:22 → 22:19:37 |
+| 恢复命令到首个 `up=1` | 约 41 秒 | 22:18:56 → 22:19:37 |
+| 告警 firing 时长 | 约 2 分钟 | 22:17:37 → 22:19:37 |
+
+关键结论：
+
+- **盲区闭合**：target 消失 2 分 15 秒后 `PetClinicTargetDown` firing；其他 4 条仍然静默。补丁前这条故障是“永不告警”，现在有确定的检测时间。
+- **reload 后的 `unknown` 不是错误**：规则组还没求值；等一个 15 秒周期就变成 `inactive / ok`。
+- **仍未覆盖**：Prometheus 自身故障（规则无法告警自己）、target 在线但 `/actuator/prometheus` 抓取失败（`up==0`）、多副本时单 Pod 掉线；这些留给 4.30 的外部探针和完整告警要求。
+- **告警会自动解除**：`up` 恢复后，`absent_over_time` 不再返回样本，告警在下一个求值周期解除。
+
+状态（2026-12-05）：演练完成；应用 `petclinic:v17` 1 副本（Pod `xfrp8`），HPA `cpu: 4%/70%`（1–5，当前 1），`up=1`；无 firing 告警。下一步 4.29 资源与扩缩容检查；4.30 补齐外部探针、Alertmanager 和完整告警要求。
 
 ## 5. 测试
 
@@ -1651,3 +1704,4 @@ kubectl scale deploy/petclinic -n petclinic --replicas=0
 25. Week 4 架构图与 SPOF 分析：已完成（见 4.27 和 `docs/week-4-architecture.md`；12 项 SPOF、3 个关键检测发现）。
 26. Week 4 故障场景与恢复策略：已完成（见 4.28 和 `docs/week-4-architecture.md` 第 4 章；10 个场景矩阵）。
 27. Week 4 演练 1：应用缩 0 与告警静默：已完成（见 4.28.1；现有告警 0 firing，`absent_over_time` 2 分钟触发；停机窗口约 7 分 30 秒）。
+28. Week 4 演练 2：补齐 target 消失告警：已完成（见 4.28.2；`PetClinicTargetDown` 在 target 消失 2 分 15 秒后 firing，恢复后自动解除）。

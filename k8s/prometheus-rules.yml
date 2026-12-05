@@ -39,6 +39,21 @@ data:
               )
               and (sli:requests:rate5m > 0)
 
+          # target 消失：Pod SD 只保留 ready=true 的 Pod。应用整体不可用时，
+          # up 序列会变成 absent，下面的 rate 类告警没有样本，不会触发。
+          # 这条规则覆盖“Prometheus 还活着，但应用 target 不见了”；
+          # Prometheus 自身故障仍需外部探针，规则无法自己告警自己。
+          - alert: PetClinicTargetDown
+            expr: absent_over_time(up{job="petclinic"}[2m]) == 1
+            labels:
+              severity: critical
+            annotations:
+              summary: "PetClinic target 消失超过 2 分钟"
+              description: >-
+                Prometheus 连续 2 分钟抓不到 app=petclinic 的 target。
+                检查应用 Deployment/Pod、Service endpoint 和 readiness；
+                现有 5xx/延迟/降级/熔断告警在 target 消失时都不会触发。
+
           # 5xx 比例：错误预算视角的“硬错误”。降级响应是 HTTP 200，不会触发这条。
           - alert: PetClinicHigh5xxRatio
             expr: |

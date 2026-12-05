@@ -316,7 +316,7 @@ fallback 的降级缓存是 **per-Pod、per-mode** 的 `lastKnownGood`，`max-st
 
 | 盲区 | 现状 | 后果 | 建议（进入 4.30） |
 |---|---|---|---|
-| target 消失 | Pod SD 只保留 `ready=true`；`up` 在 staleness 后 absent | 整站/DB/节点故障时没有样本，4 条 rate 告警可能全不响 | `absent_over_time(up{job="petclinic"}[2m])`；外部合成探针 |
+| target 消失 | Pod SD 只保留 `ready=true`；`up` 在 staleness 后 absent | 整站/DB/节点故障时没有样本，4 条 rate 告警可能全不响 | 已补 `PetClinicTargetDown`（`absent_over_time`，4.28.2）；仍需外部合成探针 |
 | DB 无自身指标 | Prometheus 只抓应用；DB 没有 exporter | 无法区分 DB 慢、挂了、空库；只能看应用侧 HikariCP | postgres_exporter，或应用侧 SQL 探针；readiness 加 schema 校验 |
 | downstream 无指标 | Prometheus 只抓应用 | downstream 自己的 5xx/延迟不可见，只能间接看降级 | 抓 downstream `/actuator/prometheus`，或加合成探针 |
 | 无外部探针 | 所有监控都在集群内、同一节点 | 节点/集群故障时没人知道 | 集群外 black-box 探针，独立于 Kubernetes |
@@ -351,7 +351,7 @@ fallback 的降级缓存是 **per-Pod、per-mode** 的 `lastKnownGood`，`max-st
 
 **改进优先级（进入 4.28–4.33）**
 
-- **P0**：DB 持久化 + 备份/恢复 + resources + 独立 schema 迁移 Job；外部合成探针 + `absent_over_time(up)` + Alertmanager；app/downstream 至少 2 副本 + PDB。
+- **P0**：DB 持久化 + 备份/恢复 + resources + 独立 schema 迁移 Job；外部合成探针 + Alertmanager（`absent_over_time` 告警已补，见 4.28.2）；app/downstream 至少 2 副本 + PDB。
 - **P1**：抓取 downstream/DB/node/kube-state-metrics；HPA behavior 和非 CPU 指标；Prometheus/Grafana 备份或远端存储；Jaeger 持久化后端。
 - **P2**：NetworkPolicy、Secret 管理、Ingress/TLS/认证；镜像 digest；burn-rate 告警；Dashboard 补 target 健康面板。
 
@@ -383,7 +383,7 @@ fallback 的降级缓存是 **per-Pod、per-mode** 的 `lastKnownGood`，`max-st
 | # | 场景 | 注入方式（lab） | 预期检测信号 | 恢复动作 | RTO / RPO | 单节点可验证 | 已有证据 / 缺口 |
 |---|---|---|---|---|---|---|---|
 | 9 | DB 空库/故障 | 删除 `demo-db` Pod 或触发 Deployment 滚动更新；**会丢数据**。前置条件：先导出数据/建 PVC/备份；否则只做架构推演。 | 空库可能仍 Ready；业务 500；`/readyz` 可能仍 UP；target 可能还在；无 DB 指标；5xx 告警只在有流量时触发。 | 重建 Pod；用 SQL 脚本重建 schema/种子数据；从备份恢复用户数据；确认 `SQL_INIT_MODE` 策略；验证 owner 数。 | 10–30 分钟（有脚本）/ 当前容器生命周期内全部写入；无备份则用户数据不可恢复。 | 是，但破坏性；需要先有备份。当前不做。 | 4.27 分析；未实测。缺口：无 PVC、无备份、无迁移 Job；readiness 不校验 schema。 |
-| 10 | 监控 target 消失 | 删除 HPA → `kubectl scale deploy/petclinic -n petclinic --replicas=0` → 观察 5–6 分钟 → 扩回 1 → 重建 HPA。 | `up{job="petclinic"}` 从 1 变成 absent；`ALERTS{alertstate="firing"}` 为空；Grafana 面板 No data；port-forward 断；没有外部探针。 | 应用扩回 1；HPA 重建；重开 port-forward；确认 `up=1`、SLI 恢复。 | 30–90 秒（应用恢复）/ 0 数据；监控空窗期间没有告警。 | 是，安全、可逆。 | 已实测（4.28.1）：现有告警 0 firing，`absent_over_time` 2 分钟触发；恢复后 `up=1`。缺口：没有把 `absent_over_time` 写成告警、没有 Alertmanager、没有外部探针。 |
+| 10 | 监控 target 消失 | 删除 HPA → `kubectl scale deploy/petclinic -n petclinic --replicas=0` → 观察 5–6 分钟 → 扩回 1 → 重建 HPA。 | `up{job="petclinic"}` 从 1 变成 absent；`PetClinicTargetDown` 在 2 分钟后 firing（4.28.2 后）；其余 4 条仍静默；Grafana 面板 No data；port-forward 断。 | 应用扩回 1；HPA 重建；重开 port-forward；确认 `up=1`、SLI 恢复。 | 30–90 秒（应用恢复）/ 0 数据；监控空窗期间没有告警。 | 是，安全、可逆。 | 4.28.1 复现静默；4.28.2 已补 `PetClinicTargetDown`（MTTD 2 分 15 秒）。缺口：没有 Alertmanager、没有外部探针、没有覆盖 Prometheus 自身故障。 |
 
 监控栈自身故障（Prometheus/Grafana/Collector/Jaeger）不在计划内的 8 个场景里，但 4.27 已列为 SPOF：Prometheus 挂 → 指标/告警/SLO 停；Grafana 挂 → 只有可视化；Collector/Jaeger 挂 → trace 断流。恢复手段和 RTO/RPO 见 3.1 第 6–9 行。当前没有外部 watchdog，Prometheus 无法告警自己。
 
@@ -449,7 +449,7 @@ fallback 的降级缓存是 **per-Pod、per-mode** 的 `lastKnownGood`，`max-st
 - 恢复：`kubectl scale deploy/petclinic -n petclinic --replicas=1`；`kubectl apply -n petclinic -f k8s/hpa.yml`；重开 port-forward。
 - 验证：`up=1`、readiness、SLI；记录 MTTD/MTTR。
 
-演练结果（2026-12-05，见 `docs/setup.md` 4.28.1）：应用缩 0 后 `up` 为空、`ALERTS` 为空；`absent_over_time(up[2m])` 返回 1；恢复后新 Pod 首个 `up=1` 在 21:55:47，`/owners` 200。现有告警 0 firing，停机窗口约 7 分 30 秒。
+演练结果（2026-12-05，见 `docs/setup.md` 4.28.1）：应用缩 0 后 `up` 为空、`ALERTS` 为空；`absent_over_time(up[2m])` 返回 1；恢复后新 Pod 首个 `up=1` 在 21:55:47，`/owners` 200。现有告警 0 firing，停机窗口约 7 分 30 秒。4.28.2 补上 `PetClinicTargetDown` 后复测：target 消失 2 分 15 秒后 firing，恢复后自动解除。
 
 ### 4.4 演练记录模板
 
@@ -660,4 +660,4 @@ grep -n 'namespace:' k8s/db.yml k8s/hpa.yml
 - 架构上，这是“单节点 + 单副本 + 弱持久化”的实验环境；它能很好地演示 Pod 自愈、HPA、熔断和降级，但不能证明节点级高可用。
 - 最大的业务风险是 `demo-db`：无 PVC、无备份、无资源限制，且 readiness 只探 TCP；Pod 重建就是空库，空库还可能通过健康检查。
 - 最大的检测风险是“只抓 ready Pod + 依赖 target 样本的告警”：整站挂掉时 target 消失，告警可能全不响；需要 `absent` 告警、外部探针和 Alertmanager。
-- 4.28 已把 4.27 的 SPOF 清单转成 10 个可执行场景；第一场演练“应用缩 0”已完成：现有告警 0 firing，`absent_over_time` 2 分钟触发，停机窗口约 7 分 30 秒。下一步 4.29 检查资源分配和自动扩缩容策略；4.30 把检测盲区转成监控和告警要求；4.32 汇总成 PRR；4.33 为关键决策写 ADR。
+- 4.28 已把 4.27 的 SPOF 清单转成 10 个可执行场景；4.28.1 复现了“整站挂掉、现有告警 0 firing”；4.28.2 补上 `PetClinicTargetDown`，复测 MTTD 2 分 15 秒，恢复后自动解除。下一步 4.29 检查资源分配和自动扩缩容策略；4.30 补齐外部探针、Alertmanager 和完整告警要求；4.32 汇总成 PRR；4.33 为关键决策写 ADR。
